@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { NoResult, colourArea, launch, pause, sleepReasons } from "./memory-saver.mjs";
+import { NoResult, colourArea, launch, loadPage, pause, sleepReasons } from "./memory-saver.mjs";
 import { startColour } from "./pages.mjs";
 
 const USAGE = `usage: node restart.mjs --out DIR [--repo DIR] NAME=APP-FOLDER...
@@ -52,6 +52,7 @@ addEventListener("load", () => setTimeout(() => report("loaded"), 100));
 
 export async function startServer() {
   const reports = [];
+  const asked = new Map();
   const editors = Object.keys(EDITORS);
   const server = http.createServer((req, res) => {
     const name = req.url.split("/").pop();
@@ -63,12 +64,14 @@ export async function startServer() {
       });
       return;
     }
+    asked.set(name, (asked.get(name) ?? 0) + 1);
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" }).end(editors.includes(name) ? editorHtml(name, editors.indexOf(name)) : plainHtml(name));
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   return {
     url: (name) => `http://127.0.0.1:${server.address().port}/page/${name}`,
     mark: () => reports.length,
+    asked: (name) => asked.get(name) ?? 0,
     since: (mark, name, types) => reports.slice(mark).filter((report) => report.name === name && types.includes(report.type)),
     close: () => new Promise((done) => (server.close(done), server.closeAllConnections())),
   };
@@ -114,16 +117,22 @@ export async function session({ label, app: folder, how, options, smoke, startAp
   const fronts = Array.from({ length: FRONTS }, (_, at) => `front-${at + 1}`);
   const start = (step) => startApp(() => launch({ app: copy, profile: work, out: join(options.out, `${label}-${how}-${step}`), repo: options.repo, noSandbox: false, env: {} }, smoke));
   let app = null;
+  const loads = [];
+  const timed = async (when, name, open, loaded) => {
+    const before = server.asked(name);
+    const one = await loadPage(app, { name, url: server.url(name), open, loaded, asked: () => server.asked(name) - before });
+    loads.push({ when, name, took: one.took, tries: one.tries });
+    if (one.tries > 1) say(`   SLOW LOAD  ${label}, ${how}, ${when}: ${one.summary}; a second try loaded it in ${one.secondTry} ms`);
+    return one;
+  };
   try {
     app = await start("first");
     for (const [index, name] of editors.entries()) {
-      await app.open(server.url(name));
-      await until(app, () => server.since(0, name, ["loaded"])[0], 60_000, `${name} never loaded`);
+      await timed("first start", name, () => app.open(server.url(name)), () => server.since(0, name, ["loaded"])[0]);
       await type(app, server, name, index);
     }
     for (const name of ["ordinary", ...fronts]) {
-      await app.open(server.url(name));
-      await until(app, () => server.since(0, name, ["loaded"])[0], 60_000, `${name} never loaded`);
+      await timed("first start", name, () => app.open(server.url(name)), () => server.since(0, name, ["loaded"])[0]);
     }
     const typed = Object.fromEntries(editors.map((name) => [name, server.since(0, name, ["hidden"]).at(-1)]));
     for (const name of editors) if (!typed[name]?.used || !typed[name].warning) throw new NoResult(`${name} should have been used and warn before the restart: ${JSON.stringify(typed[name])}`);
@@ -142,8 +151,8 @@ export async function session({ label, app: folder, how, options, smoke, startAp
     const restarted = {};
     for (const name of [...editors, "ordinary", ...fronts]) {
       const alone = server.since(restart, name, ["loaded"])[0];
-      if (!alone) await app.activate(tabs.get(name));
-      restarted[name] = await until(app, () => server.since(restart, name, ["loaded"])[0], 60_000, `${name} never loaded after the restart`);
+      if (alone) restarted[name] = alone;
+      else restarted[name] = (await timed("after the restart", name, async () => (await app.activate(tabs.get(name)), tabs.get(name)), () => server.since(restart, name, ["loaded"])[0])).report;
       restarted[name].shownFor = alone ? "loaded by itself" : "loaded when shown";
       if (editors.includes(name)) await app.shot(`after-restart-${name}`);
     }
@@ -186,6 +195,11 @@ export async function session({ label, app: folder, how, options, smoke, startAp
     say(`NO RESULT  ${label}, ${how}: ${error instanceof NoResult ? error.message : error.stack}`);
     return { label, how, lost: null, lines };
   } finally {
+    if (loads.length) {
+      const all = loads.map(({ took }) => took).sort((a, b) => a - b);
+      say(`   LOAD TIMES  ${label}, ${how}: ${all.length} loads, half within ${all[Math.floor(all.length / 2)]} ms, slowest ${all.at(-1)} ms (${loads.find(({ took }) => took === all.at(-1)).name}), second tries ${loads.filter(({ tries }) => tries > 1).length}`);
+      writeFileSync(join(options.out, `loads-${label}-${how}.json`), JSON.stringify(loads));
+    }
     await app?.stop();
     await server.close();
     rmSync(work, { recursive: true, force: true });

@@ -49,6 +49,50 @@ export const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
 export class NoResult extends Error {}
 
+function stateOf({ pid, type, command }) {
+  const read = (name) => {
+    try {
+      return readFileSync(`/proc/${pid}/${name}`, "utf8").trim();
+    } catch (error) {
+      return `unreadable: ${error.code}`;
+    }
+  };
+  const status = read("status");
+  return { pid, type, state: /State:\s*(.*)/.exec(status)?.[1], rss: /VmRSS:\s*(.*)/.exec(status)?.[1], threads: /Threads:\s*(.*)/.exec(status)?.[1], wchan: read("wchan"), schedstat: read("schedstat"), command: command?.slice(0, 160) };
+}
+
+export async function loadPage(app, { name, url, open, loaded, asked = () => null, firstMs = 90_000, againMs = 90_000, pollMs = 100 }) {
+  const from = Date.now();
+  const tab = await open();
+  const wait = async (ms) => {
+    const limit = Date.now() + ms;
+    for (;;) {
+      const found = await loaded();
+      if (found) return found;
+      app.check();
+      if (Date.now() > limit) return null;
+      await pause(pollMs);
+    }
+  };
+  let report = await wait(firstMs);
+  if (report) return { tab, report, took: Date.now() - from, tries: 1 };
+  const failure = {
+    name, url, waitedMs: Date.now() - from, serverSawRequests: asked(), tab: (await app.tabs().catch(() => [])).find(({ id }) => id === tab) ?? "not listed",
+    machine: ["loadavg", "pressure/cpu", "pressure/memory", "pressure/io"].map((file) => { try { return `${file}: ${readFileSync(`/proc/${file}`, "utf8").trim()}`; } catch { return `${file}: unreadable`; } }),
+    processes: (app.processes?.() ?? []).map(stateOf), log: app.log().replace(/\x1b\[[0-9;]*m/g, "").split("\n").slice(-300),
+  };
+  if (app.out) {
+    writeFileSync(join(app.out, `not-loaded-${name}.json`), JSON.stringify(failure, null, 1));
+    await app.shot(`not-loaded-${name}`).catch(() => {});
+  }
+  const again = Date.now();
+  await app.reload(tab).catch(() => {});
+  report = await wait(againMs);
+  const summary = `${name} didn't load within ${Math.round(failure.waitedMs / 1000)} s; the server saw ${failure.serverSawRequests ?? "an unknown number of"} requests for it; tab ${JSON.stringify(failure.tab).slice(0, 160)}; page processes ${failure.processes.filter(({ type }) => type === "renderer").map(({ state }) => state?.[0]).join("")}`;
+  if (!report) throw new NoResult(`${summary}; a second try didn't load it either`);
+  return { tab, report, took: Date.now() - from, secondTry: Date.now() - again, tries: 2, summary };
+}
+
 export function parseArgs(argv) {
   const options = { app: null, pkg: null, out: null, repo: process.cwd(), expect: "any", waitMinutes: 45, watchMinutes: 0, beatSeconds: 5, noSandbox: false, label: null, env: {} };
   const words = [...argv];
