@@ -50,6 +50,13 @@ export function describeStall({ from, ms, by, before, during, main }, start) {
   return `LONG WAIT  ${(ms / 1000).toFixed(1)} s, ${((from - start) / 60_000).toFixed(1)} min in, seen by ${by.join(" and ")}\n        main thread: ${states || "not sampled"}\n        before: ${list(before)}\n        during: ${list(during)}`;
 }
 
+export function passes(log, fromMs, toMs) {
+  const times = [...log.replace(/\x1b\[[0-9;]*m/g, "").matchAll(/^\[(\S+Z) .*video upscaling setting/gm)].map(([, at]) => Date.parse(at)).filter((at) => at >= fromMs && at <= toMs);
+  const seconds = (toMs - fromMs) / 1000;
+  const perMinute = Array.from({ length: Math.floor(seconds / 60) }, (_, minute) => times.filter((at) => at >= fromMs + minute * 60_000 && at < fromMs + (minute + 1) * 60_000).length).sort((a, b) => a - b);
+  return { count: times.length, perSecond: times.length / seconds, quietest: perMinute[0] ?? times.length, busiest: perMinute.at(-1) ?? times.length };
+}
+
 export function percentiles(values) {
   const sorted = [...values].sort((a, b) => a - b);
   const at = (part) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * part))];
@@ -180,7 +187,7 @@ async function watch({ smoke, options, print }) {
   const loops = [];
   try {
     desktop = await startDesktop(smoke, join(work, "run"));
-    app = await launch({ ...options, ownSession: true, noSandbox: false, xDisplay: desktop.display, env: { ARDIA_TEST_TELEMETRY_ENDPOINT: `http://127.0.0.1:${inbox.address().port}/otel/v1/logs` }, settings: { memorySaverMode: "moderate", sleepUnusedTabsAfter: "1h" } }, smoke);
+    app = await launch({ ...options, ownSession: true, noSandbox: false, xDisplay: desktop.display, env: { ARDIA_PROFILE: "summary", ARDIA_TEST_TELEMETRY_ENDPOINT: `http://127.0.0.1:${inbox.address().port}/otel/v1/logs` }, settings: { memorySaverMode: "moderate", sleepUnusedTabsAfter: "1h" } }, smoke);
     const check = () => {
       app.check();
       if (desktop.ended()) throw new NoResult(`sway ended: ${JSON.stringify(desktop.ended())}`);
@@ -302,6 +309,7 @@ async function watch({ smoke, options, print }) {
     print(`PROVEN   stopping Ardia on purpose for 2 s was seen as a wait of ${(seen[0].ms / 1000).toFixed(1)} s by ${seen[0].by.join(" and ")}`);
 
     const from = now();
+    const fromDate = Date.now();
     const end = from + options.minutes * 60_000;
     let turn = 0;
     while (now() < end) {
@@ -326,6 +334,8 @@ async function watch({ smoke, options, print }) {
     print(`WATCHED  ${minutes} min; clicks: ${percentiles(watched.filter(({ event }) => event === "click").map(({ took }) => took))}; questions: ${percentiles(watched.filter(({ event }) => event === "asked").map(({ took }) => took))}; tab switches: ${percentiles(watched.filter(({ event }) => event === "switched").map(({ took }) => took))}`);
     const counts = watched.filter(({ event }) => event === "awake").map(({ count }) => count);
     print(`TABS     awake ${Math.max(...counts)} at most, ${counts.at(-1)} at the end; put to sleep: ${sleeps.length}${sleeps.length ? `, at ${sleeps.map(({ at }) => ((at - from) / 60_000).toFixed(1)).join(", ")} min` : ""}`);
+    const pass = passes(app.log(), fromDate, Date.now());
+    print(`PASSES   the app's whole update pass ran ${pass.count} times, ${pass.perSecond.toFixed(1)} a second, between ${pass.quietest} and ${pass.busiest} in any minute, with no download running (counted from its refused video upscaling call; the app doesn't log how long a pass takes, its own summaries are in ardia.log)`);
     print(`GRAPHICS process changes while watching: ${watched.filter(({ event }) => event === "graphics").length}`);
     for (const stall of long) print(describeStall(stall, from));
     print(long.length ? `FREEZES  ${long.length} waits over a second, the longest ${(Math.max(...long.map(({ ms }) => ms)) / 1000).toFixed(1)} s` : "FREEZES  none: no click and no question waited a second");

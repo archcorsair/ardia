@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { describeStall, parse, percentiles, stalls, swayMessage, xwaylandWindows } from "./graphics-run.mjs";
+import { describeStall, parse, passes, percentiles, stalls, swayMessage, xwaylandWindows } from "./graphics-run.mjs";
 
 test("waits that overlap are one freeze, with what came before it", () => {
   const events = [
@@ -29,4 +29,12 @@ test("the small parts", () => {
   assert.deepEqual(xwaylandWindows({ nodes: [{ nodes: [{ shell: "xwayland", pid: 5, rect: { width: 9 }, window_properties: { class: "Ardia" } }, { shell: "xdg_shell", pid: 6 }], floating_nodes: [] }] }), [{ pid: 5, class: "Ardia", rect: { width: 9 } }]);
   assert.equal(parse(["--app", "/a", "--out", "/b", "--minutes", "1"]).minutes, 1);
   assert.throws(() => parse(["--out", "/b"]));
+});
+
+test("update passes are counted from the app's own log, inside the watched time only", () => {
+  const at = (second) => Date.parse("2026-12-22T11:00:00.000Z") + second * 1000;
+  const line = (second, text = "the engine didn't take the video upscaling setting: no") => `[${new Date(at(second)).toISOString()} \x1b[34mDEBUG\x1b[0m ardia_app::media] ${text}\n`;
+  const log = [line(1), line(61), line(62), line(70, "something else"), line(130), line(400)].join("");
+  assert.deepEqual(passes(log, at(60), at(180)), { count: 3, perSecond: 0.025, quietest: 1, busiest: 2 });
+  assert.equal(passes("", at(0), at(60)).count, 0);
 });
