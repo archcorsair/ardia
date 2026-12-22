@@ -61,41 +61,58 @@ function stateOf({ pid, type, command }) {
   return { pid, type, state: /State:\s*(.*)/.exec(status)?.[1], rss: /VmRSS:\s*(.*)/.exec(status)?.[1], threads: /Threads:\s*(.*)/.exec(status)?.[1], wchan: read("wchan"), schedstat: read("schedstat"), command: command?.slice(0, 160) };
 }
 
-export async function loadPage(app, { name, url, open, loaded, asked = () => null, firstMs = 90_000, againMs = 90_000, pollMs = 100 }) {
+async function evidence(app, { name, url, tab, asked, waitedMs }) {
+  const file = (path) => {
+    try {
+      return `${path}: ${readFileSync(`/proc/${path}`, "utf8").trim()}`;
+    } catch {
+      return `${path}: unreadable`;
+    }
+  };
+  const found = {
+    name, url, waitedMs, serverSawRequests: asked(), tab: (await app.tabs().catch(() => [])).find(({ id }) => id === tab) ?? "not listed",
+    machine: ["loadavg", "pressure/cpu", "pressure/memory", "pressure/io"].map(file),
+    processes: (app.processes?.() ?? []).map(stateOf), log: app.log().replace(/\x1b\[[0-9;]*m/g, "").split("\n"),
+  };
+  if (app.out) {
+    const base = join(app.out, `not-loaded-${name}-after-${Math.round(waitedMs / 1000)}s`);
+    try {
+      mkdirSync(app.out, { recursive: true });
+      writeFileSync(`${base}.json`, JSON.stringify(found, null, 1));
+    } catch (error) {
+      console.log(`NOTE  the evidence for ${name} couldn't be saved: ${error.message}`);
+    }
+    await app.shot(`not-loaded-${name}-after-${Math.round(waitedMs / 1000)}s`).catch(() => {});
+  }
+  const pages = found.processes.filter(({ type }) => type === "renderer").map(({ state }) => state?.[0]).join("");
+  return `${name} wasn't loaded after ${(waitedMs / 1000).toFixed(0)} s; the server saw ${found.serverSawRequests ?? "an unknown number of"} requests for it; the tab says ${found.tab.page ?? found.tab}; states of the page processes: ${pages || "none"}; ${found.machine[0]}`;
+}
+
+export async function loadPage(app, { name, url, open, loaded, asked = () => null, noteMs = 20_000, firstMs = 90_000, againMs = 90_000, pollMs = 100 }) {
   const from = Date.now();
   const tab = await open();
-  const wait = async (ms) => {
-    const limit = Date.now() + ms;
+  const notes = [];
+  const wait = async (ms, notedAt) => {
+    const began = Date.now();
     for (;;) {
       const found = await loaded();
       if (found) return found;
       app.check();
-      if (Date.now() > limit) return null;
+      const waited = Date.now() - began;
+      if (notedAt && !notes.length && waited >= notedAt) notes.push(await evidence(app, { name, url, tab, asked, waitedMs: Date.now() - from }));
+      if (waited > ms) return null;
       await pause(pollMs);
     }
   };
-  let report = await wait(firstMs);
-  if (report) return { tab, report, took: Date.now() - from, tries: 1 };
-  const failure = {
-    name, url, waitedMs: Date.now() - from, serverSawRequests: asked(), tab: (await app.tabs().catch(() => [])).find(({ id }) => id === tab) ?? "not listed",
-    machine: ["loadavg", "pressure/cpu", "pressure/memory", "pressure/io"].map((file) => { try { return `${file}: ${readFileSync(`/proc/${file}`, "utf8").trim()}`; } catch { return `${file}: unreadable`; } }),
-    processes: (app.processes?.() ?? []).map(stateOf), log: app.log().replace(/\x1b\[[0-9;]*m/g, "").split("\n").slice(-300),
-  };
-  if (app.out) {
-    try {
-      mkdirSync(app.out, { recursive: true });
-      writeFileSync(join(app.out, `not-loaded-${name}.json`), JSON.stringify(failure, null, 1));
-    } catch (error) {
-      console.log(`NOTE  the evidence for ${name} couldn't be saved: ${error.message}`);
-    }
-    await app.shot(`not-loaded-${name}`).catch(() => {});
-  }
+  let report = await wait(firstMs, noteMs);
+  if (report) return { tab, report, took: Date.now() - from, tries: 1, notes };
+  notes.push(await evidence(app, { name, url, tab, asked, waitedMs: Date.now() - from }));
   const again = Date.now();
   await app.reload(tab).catch(() => {});
   report = await wait(againMs);
-  const summary = `${name} didn't load within ${Math.round(failure.waitedMs / 1000)} s; the server saw ${failure.serverSawRequests ?? "an unknown number of"} requests for it; tab ${JSON.stringify(failure.tab).slice(0, 160)}; page processes ${failure.processes.filter(({ type }) => type === "renderer").map(({ state }) => state?.[0]).join("")}`;
-  if (!report) throw new NoResult(`${summary}; a second try didn't load it either`);
-  return { tab, report, took: Date.now() - from, secondTry: Date.now() - again, tries: 2, summary };
+  const summary = notes.at(-1);
+  if (!report) throw new NoResult(`${notes.join(" || ")}; a second try didn't load it either`);
+  return { tab, report, took: Date.now() - from, secondTry: Date.now() - again, tries: 2, notes, summary };
 }
 
 export function parseArgs(argv) {

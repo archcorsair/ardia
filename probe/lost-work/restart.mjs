@@ -122,7 +122,8 @@ export async function session({ label, app: folder, how, options, smoke, startAp
     const before = server.asked(name);
     const one = await loadPage(app, { name, url: server.url(name), open, loaded, asked: () => server.asked(name) - before });
     loads.push({ when, name, took: one.took, tries: one.tries });
-    if (one.tries > 1) say(`   SLOW LOAD  ${label}, ${how}, ${when}: ${one.summary}; a second try loaded it in ${one.secondTry} ms`);
+    for (const line of one.notes) say(`   SLOW LOAD  ${label}, ${how}, ${when}: ${line}`);
+    if (one.tries > 1) say(`   SLOW LOAD  ${label}, ${how}, ${when}: a second try loaded ${name} in ${one.secondTry} ms`);
     return one;
   };
   try {
