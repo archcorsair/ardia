@@ -350,7 +350,7 @@ async function watch({ smoke, options, print }) {
     let used = 0;
     if (options.squeeze) {
       used = mebibytes("memory.current");
-      tracer = spawn("sudo", ["-n", "bpftrace", "-q", "-B", "line", join(fileURLToPath(import.meta.url), "../memory-trace.bt"), String(app.mainPid())], { stdio: ["ignore", "pipe", "pipe"] });
+      tracer = spawn("sudo", ["-n", "bpftrace", "-B", "line", join(fileURLToPath(import.meta.url), "../memory-trace.bt"), String(app.mainPid())], { stdio: ["ignore", "pipe", "pipe"] });
       let complaints = "";
       tracer.stdout.setEncoding("utf8").on("data", (chunk) => (traced += chunk));
       tracer.stderr.setEncoding("utf8").on("data", (chunk) => (complaints += chunk));

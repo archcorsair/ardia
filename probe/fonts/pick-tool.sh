@@ -2,7 +2,7 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd); device=$1; work=$(mktemp -d)
 mapfile -t files < <(find /usr/share/fonts -name '*.ttf' -size +60k | sort | awk 'NR % 20 == 0' | awk 'NR <= 60')
-run() { case "$1" in *.py) exec sudo -n python3 -I "$1" "$2" "$3" ;; *) exec sudo -n env BPFTRACE_MAX_STRLEN=160 bpftrace -q -B line "$1" "$2" "$3" ;; esac; }
+run() { case "$1" in *.py) exec sudo -n python3 -I "$1" "$2" "$3" ;; *) exec sudo -n env BPFTRACE_STRLEN=160 BPFTRACE_MAX_STRLEN=160 bpftrace -B line "$1" "$2" "$3" ;; esac; }
 for tool in "$here/trace.bt" "$here/trace-numbers.bt" "$here/sampler.py"; do
   python3 -I - "${files[@]}" <<'PY'
 import os, sys
@@ -25,6 +25,6 @@ print(f'      saw {files} of {wanted} files, {len(rows)} waits, {waited:.0f} ms 
 sys.exit(0 if files >= wanted * 0.9 and wanted * 6 <= waited <= wanted * 20 else 1)
 PY
   then echo "TOOL  $(basename "$tool") gives the right answer on a program with known reads" >&2; echo "$tool"; exit 0; fi
-  echo "NOTE  $(basename "$tool") doesn't: $(grep -m 3 -A1 -iE 'error|denied|traceback' "$work/problem" | cut -c1-200 | tr '\n' ' ')" >&2
+  echo "NOTE  $(basename "$tool") doesn't: it said:" >&2; { grep -v deprecated "$work/problem"; grep -vE '^[FRODTX] ' "$work/said"; } | cut -c1-240 | awk 'NR <= 8 { print "      " $0 }' >&2
 done
 exit 1
