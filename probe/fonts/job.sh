@@ -17,9 +17,9 @@ bash "$here/../lost-work/make-app.sh" "$BASE" published "$AGENT_DOWNLOADS/$BASE_
 cat "$work/main.log"; mv "$work/nightly/ardia" "$apps/nightly"
 compared=("nightly.5=$apps/nightly" "1677fc5d08=$apps/main=index")
 if [ -n "${FIX:-}" ]; then
+  proof=0; bash "$here/prove-fix.sh" || proof=$?; echo "PROOF OF THE FIX exit $proof, $(date -u +%T)"
   bash "$here/../lost-work/make-app.sh" "$FIX" published build "$apps/fix" > "$work/fix.log" 2>&1 || { tail -80 "$work/fix.log"; echo "NO RESULT  the app with the fix couldn't be built"; exit 3; }
   tail -3 "$work/fix.log"; compared+=("with-fix=$apps/fix=index")
-  if [ -n "${FIX_TEST:-}" ]; then bash "$here/whole-set.sh" "$FIX" "${FIX_TEST%%:*}" "${FIX_TEST#*:}" || echo "whole font set exit $?"; fi
 fi
 tar -I zstd -xf "$AGENT_DOWNLOADS/$BASE_RUN/linux-ci-bins-x64/linux-bins.tar.zst" -C "$work/symbols" libardia_app_host.so.debug
 find "$work/symbols" -name '*.debug' | while read -r file; do
@@ -33,7 +33,7 @@ size=$(du -sm /usr/share/fonts | cut -f1); truncate -s "$((size * 13 / 10 + 200)
 loop=$(sudo losetup --find --show "$work/fonts.img"); sectors=$(sudo blockdev --getsz "$loop")
 quiet sudo dmsetup create slowfonts --table "0 $sectors delay $loop 0 0"
 quiet sudo mkfs.ext4 -q -N 60000 /dev/mapper/slowfonts
-sudo mkdir -p "$work/new"; sudo mount -o noatime /dev/mapper/slowfonts "$work/new"; sudo rmdir "$work/new/lost+found"; sudo cp -a /usr/share/fonts/. "$work/new/"; sudo umount "$work/new"
+sudo mkdir -p "$work/new"; sudo mount -o noatime /dev/mapper/slowfonts "$work/new"; sudo rmdir "${work:?}/new/lost+found"; sudo cp -a /usr/share/fonts/. "$work/new/"; sudo umount "$work/new"
 sudo mount -o noatime /dev/mapper/slowfonts /usr/share/fonts
 quiet sudo fc-cache -f
 sudo dmsetup suspend slowfonts; sudo dmsetup reload slowfonts --table "0 $sectors delay $loop 0 $delay"; sudo dmsetup resume slowfonts
