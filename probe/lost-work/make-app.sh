@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 commit=$1 engine_from=$2 bins_from=$3 out=$4
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "NO RESULT  $commit isn't a full commit id" >&2; exit 3; }
 root=$PWD; work=$(mktemp -d); src=$work/src
 quiet() { local log; log=$(mktemp "$work/log.XXXXXX"); "$@" > "$log" 2>&1 || { tail -60 "$log" >&2; echo "NO RESULT  making the app from $commit failed: $*" >&2; exit 3; }; }
 stage() {
