@@ -15,6 +15,7 @@ more tabs go to sleep, and compares how many stay awake and how much memory (PSS
 Each round runs both builds side by side and swaps which one starts first. Exits 0 when every round gave numbers, else 3.`;
 
 const MIB = 1024;
+const LEAST_MIB = 200;
 
 export const MIX = ["socket", "plain", "closedSocket", "socket", "untouched", "form", "socket", "plain", "closedSocket", "socket", "untouched", "socket", "plain", "closedSocket", "socket", "untouched"];
 
@@ -24,24 +25,33 @@ export function pagesFor(keep) {
   return [...named, ...Array.from({ length: keep }, (_, at) => ({ kind: "plain", name: `newest-${at + 1}` }))];
 }
 
-export function parseProcesses(text, runtime) {
-  const rows = [];
+export function parseSizes(text) {
+  const sizes = new Map();
   for (const part of text.split("== ").slice(1)) {
-    const [head, exe = "", command = "", ...rest] = part.split("\n");
-    if (!exe.startsWith(runtime)) continue;
-    const pss = /^Pss:\s+(\d+) kB/m.exec(rest.join("\n"));
-    const swap = /^SwapPss:\s+(\d+) kB/m.exec(rest.join("\n"));
-    rows.push({ pid: Number(head), type: /--type=([\w-]+)/.exec(command)?.[1] ?? (exe.endsWith("handler") ? "crash handler" : "browser"), extension: command.includes("--extension-process"), pss: pss ? Number(pss[1]) : null, swap: swap ? Number(swap[1]) : 0 });
+    const field = (name) => new RegExp(`^${name}:\\s+(\\d+) kB`, "m").exec(part)?.[1];
+    if (field("Pss") !== undefined) sizes.set(Number(part.split("\n")[0]), { pss: Number(field("Pss")), swap: Number(field("SwapPss") ?? 0) });
   }
-  return rows;
+  return sizes;
 }
 
-const SCRIPT = `for p in "$@"; do echo "== $p"; readlink "/proc/$p/exe" || echo; tr '\\0\\n' '  ' < "/proc/$p/cmdline"; echo; cat "/proc/$p/smaps_rollup"; done 2>/dev/null; true`;
+const SCRIPT = `for p in "$@"; do echo "== $p"; cat "/proc/$p/smaps_rollup"; done 2>/dev/null; true`;
 
 export function measure(app) {
-  const got = spawnSync("sudo", ["-n", "sh", "-c", SCRIPT, "sh", ...app.pids().map(String)], { encoding: "utf8", maxBuffer: 1 << 26 });
+  const processes = app.processes();
+  const got = spawnSync("sudo", ["-n", "sh", "-c", SCRIPT, "sh", ...processes.map(({ pid }) => String(pid))], { encoding: "utf8", maxBuffer: 1 << 26 });
   if (got.status !== 0) throw new NoResult(`reading process memory failed: ${got.stderr}`);
-  return parseProcesses(got.stdout, app.runtime);
+  const sizes = parseSizes(got.stdout);
+  const running = new Set(app.processes().map(({ pid }) => pid));
+  return processes.filter(({ pid }) => running.has(pid)).map(({ pid, type, extension }) => ({ pid, type, extension, pss: sizes.get(pid)?.pss ?? null, swap: sizes.get(pid)?.swap ?? 0 }));
+}
+
+export function listOf(rows) {
+  const groups = new Map();
+  for (const { type, extension, pss, swap } of rows) {
+    const name = extension ? "extension" : type === "renderer" ? "page" : type;
+    groups.set(name, [...(groups.get(name) ?? []), (pss ?? 0) + swap]);
+  }
+  return [...groups].map(([name, sizes]) => `${name} x${sizes.length}: ${sizes.sort((a, b) => b - a).map((size) => (size / MIB).toFixed(0)).join("+")} MiB`).join("; ");
 }
 
 export function totals(rows) {
@@ -49,7 +59,14 @@ export function totals(rows) {
   if (unread || !rows.length) throw new NoResult(`${unread} of ${rows.length} processes had no readable memory`);
   const sum = (list) => list.reduce((all, { pss, swap }) => all + pss + swap, 0) / MIB;
   const pages = rows.filter(({ type, extension }) => type === "renderer" && !extension);
-  return { total: sum(rows), renderers: sum(pages), rendererCount: pages.length, processes: rows.length };
+  const count = (wanted) => rows.filter(({ type }) => type === wanted).length;
+  const problems = [];
+  if (count("browser") !== 1) problems.push(`${count("browser")} browser processes`);
+  if (count("gpu-process") !== 1) problems.push(`${count("gpu-process")} graphics processes`);
+  if (!pages.length) problems.push("no page process");
+  if (sum(rows) < LEAST_MIB) problems.push(`only ${sum(rows).toFixed(0)} MiB in all`);
+  if (problems.length) throw new NoResult(`these numbers can't be Ardia's: ${problems.join(", ")} (${listOf(rows)})`);
+  return { total: sum(rows), renderers: sum(pages), rendererCount: pages.length, processes: rows.length, list: listOf(rows) };
 }
 
 export async function side(app, pages, server, { ready = async () => {}, settleMs = 200_000, limitMs, floorMs = 600_000, pollMs = 10_000, patienceMs = 45_000, read = measure }) {
@@ -80,6 +97,7 @@ export async function side(app, pages, server, { ready = async () => {}, settleM
   };
   const before = totals(read(app));
   let awake = await awakeTabs();
+  if (before.rendererCount < pages.length / 2) throw new NoResult(`${pages.length} tabs were open but only ${before.rendererCount} page processes ran (${before.list})`);
   let changed = Date.now();
   let settled = false;
   while (Date.now() - opened < limitMs) {
@@ -139,11 +157,16 @@ export function summary(rounds, newest) {
   const more = rounds.map((round) => round.with.after.total - round.without.after.total);
   const extra = rounds.map((round) => round.with.awake.length - round.without.awake.length);
   lines.push(`COST     memory with the fix minus without, per round: ${range(more)}; extra tabs awake per round: ${extra.join(", ")}`);
+  const kinds = (awake) => awake.reduce((all, { name }) => ({ ...all, [name.replace(/-\d+$/, "")]: (all[name.replace(/-\d+$/, "")] ?? 0) + 1 }), {});
+  const first = kinds(rounds[0].with.awake);
+  const plainly = { socket: "with an open connection", closedSocket: "whose connection had already closed (the known cost shared with Windows, #12658)", form: "that came from a form", untouched: "nobody used", plain: "ordinary" };
+  const other = kinds(rounds[0].without.awake);
+  lines.push(`EXTRA    of the extra tabs in round 1: ${Object.keys(first).filter((kind) => first[kind] > (other[kind] ?? 0)).map((kind) => `${first[kind] - (other[kind] ?? 0)} ${plainly[kind] ?? kind}`).join(", ") || "none"}`);
   if (extra.every((count) => count > 0)) lines.push(`PER TAB  ${range(more.map((value, at) => value / extra[at]))} for each extra tab kept awake`);
   else lines.push("PER TAB  no number: the two builds kept the same tabs awake in at least one round");
   const kept = rounds.map(({ with: { awake, after } }) => ({ count: awake.length, each: after.renderers / Math.max(1, after.rendererCount) }));
   lines.push(`PAGES    with the fix, the average page process uses ${range(kept.map(({ each }) => each))}`);
-  lines.push(`NOTE     the ${newest} newest tabs always stay awake; the pages here are almost empty, so a real page costs more, and the mix of tabs is a guess`);
+  lines.push(`NOTE     the ${newest} newest tabs always stay awake; the pages here are almost empty, so a real page costs more, and the mix of tabs is a guess with far more connections and forms than most people have`);
   return lines;
 }
 
@@ -177,6 +200,29 @@ async function main() {
   const keep = keptOnMaximum(totalmem());
   const sample = () => pressure(readFileSync("/proc/meminfo", "utf8"), readFileSync("/proc/pressure/memory", "utf8"));
   print(`SET UP   ${pagesFor(keep).length} tabs, same order in both builds: ${pagesFor(keep).map(({ name }) => name).join(", ")}`);
+  for (const label of ["without", "with"]) {
+    const work = mkdtempSync(join(tmpdir(), "ardia-memory-proof-"));
+    let app = null;
+    let server = null;
+    try {
+      cpSync(options[label], join(work, label), { recursive: true, verbatimSymlinks: true });
+      app = await launch({ app: join(work, label), out: join(options.out, `proof-${label}`), repo: options.repo, ownSession: true, noSandbox: false, env: {} }, smoke);
+      const pages = pagesFor(0).slice(0, 5);
+      server = await startPages(pages);
+      for (const { name } of pages) await app.open(server.url(name));
+      await pause(5_000);
+      const seen = totals(measure(app));
+      if (seen.rendererCount < 3) throw new NoResult(`5 tabs were open but only ${seen.rendererCount} page processes ran (${seen.list})`);
+      print(`PROOF    ${label.padEnd(7)} with 5 tabs: ${mib(seen.total)}: ${seen.list}`);
+    } catch (error) {
+      print(`NO RESULT  the small run on the ${label} build: ${error instanceof NoResult ? error.message : error.stack}`);
+      await app?.stop();
+      process.exit(3);
+    }
+    await app.stop();
+    await server.close();
+    rmSync(work, { recursive: true, force: true });
+  }
   const rounds = [];
   let code = 0;
   for (let round = 1; round <= options.rounds; round += 1) {
@@ -209,6 +255,8 @@ async function main() {
       for (const label of ["without", "with"]) {
         const { settled, awake, before, after } = result[label];
         print(`ROUND ${round}  ${label.padEnd(7)} ${awake.length} of ${result[label].opened} tabs awake when measured, ${after.rendererCount} page processes; ${mib(before.total)} before, ${mib(after.total)} after${settled ? "" : "; NOT SETTLED"}`);
+        print(`           before: ${before.list}`);
+        print(`           after:  ${after.list}`);
         for (const { name, why } of awake) print(`           awake: ${name.padEnd(16)} ${why}`);
         if (!settled) throw new NoResult(`the ${label} build was still putting tabs to sleep`);
       }

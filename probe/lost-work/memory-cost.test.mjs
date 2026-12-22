@@ -1,21 +1,41 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
-import { MIX, pagesFor, parseProcesses, pressure, roundPressure, side, summary, totals } from "./memory-cost.mjs";
+import { MIX, pagesFor, parseSizes, pressure, roundPressure, side, summary, totals } from "./memory-cost.mjs";
+import { processesIn } from "./memory-saver.mjs";
 import { startPages } from "./pages.mjs";
 import { FakeApp } from "./memory-saver.test.mjs";
 
-const process = (pid, exe, command, body) => `== ${pid}\n${exe}\n${command}\n${body}\n`;
-const kb = (pss, swap = 0) => `Pss:   ${pss} kB\nPss_Anon: 5 kB\nSwapPss:  ${swap} kB`;
+test("Ardia's processes are found by their folder, whatever they call themselves", () => {
+  const proc = mkdtempSync(join(tmpdir(), "f8b-proc-"));
+  const app = "/tmp/a/without/lib/ardia";
+  const add = (pid, command) => (mkdirSync(join(proc, String(pid))), writeFileSync(join(proc, String(pid), "cmdline"), command));
+  add(1, `${app}/ardia\0--no-onboarding\0`);
+  add(2, `${app}/ardia --type=gpu-process --x`);
+  add(3, `${app}/ardia --type=renderer --y`);
+  add(4, `${app}/ardia --type=renderer --extension-process`);
+  add(5, `${app}/chrome_crashpad_handler\0--monitor-self\0`);
+  add(6, "/tmp/a/with/lib/ardia/ardia --type=renderer");
+  add(7, "Xvfb\0:99\0");
+  add(8, `bash\0${app}/ardia-launch\0`);
+  mkdirSync(join(proc, "sys"));
+  assert.deepEqual(processesIn(app, proc).map(({ pid, type, extension }) => [pid, type, extension]), [[1, "browser", false], [2, "gpu-process", false], [3, "renderer", false], [4, "renderer", true], [5, "crash handler", false]]);
+});
 
-test("only Ardia's own processes count, and an unreadable one gives no number", () => {
-  const text = process(1, "/w/app/lib/ardia/ardia", "ardia --no-onboarding", kb(204800)) + process(2, "/w/app/lib/ardia/ardia", "ardia --type=renderer --x", kb(40960, 1024)) +
-    process(3, "/w/app/lib/ardia/ardia", "ardia --type=renderer --extension-process", kb(10240)) + process(4, "/usr/bin/Xvfb", "Xvfb :99", kb(999999)) + process(5, "/w/app/lib/ardia/ardia", "ardia --type=zygote", kb(1024));
-  const rows = parseProcesses(text, "/w/app/lib/ardia");
-  assert.deepEqual(rows.map(({ type }) => type), ["browser", "renderer", "renderer", "zygote"]);
-  assert.deepEqual(totals(rows), { total: 252, renderers: 41, rendererCount: 1, processes: 4 });
-  assert.throws(() => totals(parseProcesses(process(1, "/w/app/lib/ardia/ardia", "ardia", ""), "/w/app")), /1 of 1 processes had no readable memory/);
+test("impossible numbers give no result", () => {
+  const one = (type, pss, extension = false) => ({ type, pss, swap: 0, extension });
+  const good = [one("browser", 204800), one("gpu-process", 51200), one("renderer", 40960), one("renderer", 10240, true)];
+  assert.deepEqual(totals(good), { total: 300, renderers: 40, rendererCount: 1, processes: 4, list: "browser x1: 200 MiB; gpu-process x1: 50 MiB; page x1: 40 MiB; extension x1: 10 MiB" });
+  assert.throws(() => totals([one("crash handler", 3072)]), /can't be Ardia's: 0 browser processes, 0 graphics processes, no page process, only 3 MiB in all \(crash handler x1: 3 MiB\)/);
+  assert.throws(() => totals(good.filter(({ type }) => type !== "gpu-process")), /0 graphics processes/);
+  assert.throws(() => totals(good.filter(({ type, extension }) => type !== "renderer" || extension)), /no page process/);
+  assert.throws(() => totals([...good, one("browser", 1)]), /2 browser processes/);
+  assert.throws(() => totals([...good, one("renderer", null)]), /1 of 5 processes had no readable memory/);
   assert.throws(() => totals([]), /0 of 0/);
+  assert.deepEqual([...parseSizes("== 12\nPss:   100 kB\nPss_Anon: 5 kB\nSwapPss:  7 kB\n== 13\n")], [[12, { pss: 100, swap: 7 }]]);
 });
 
 test("the mix is the one that was asked for", () => {
@@ -30,7 +50,7 @@ const drive = async (sleeps, extra = {}) => {
   const pages = pagesFor(4);
   const server = await startPages(pages, { updateMs: 30 });
   const app = new FakeApp({ sleeps: (name) => !name.startsWith("newest") && sleeps(name) });
-  const read = () => [{ type: "browser", pss: 102400, swap: 0 }, ...app.rows.filter(({ asleep }) => !asleep).map(() => ({ type: "renderer", pss: 20480, swap: 0 }))];
+  const read = () => [{ type: "browser", pss: 102400, swap: 0 }, { type: "gpu-process", pss: 102400, swap: 0 }, ...app.rows.filter(({ asleep }) => !asleep).map(() => ({ type: "renderer", pss: 20480, swap: 0 }))];
   try {
     return await side(app, pages, server, { settleMs: 200, floorMs: 100, limitMs: 4_000, pollMs: 20, read, ...extra });
   } finally {
@@ -44,11 +64,12 @@ test("both builds are compared after the sleeps have stopped", async () => {
   assert.equal(without.settled && fixed.settled, true);
   assert.equal(without.awake.length, 4);
   assert.equal(fixed.awake.length, 11);
-  assert.equal(without.before.total, 500);
+  assert.equal(without.before.total, 600);
   const text = summary([{ without, with: fixed }, { without, with: fixed }, { without, with: fixed }], 4).join("\n");
-  assert.match(text, /WITHOUT {2}tabs awake 4, 4, 4 of 20; .*after the sleeps 180 MiB \(180, 180, 180\)/);
+  assert.match(text, /WITHOUT {2}tabs awake 4, 4, 4 of 20; .*after the sleeps 280 MiB \(280, 280, 280\)/);
   assert.match(text, /COST .*140 MiB \(140, 140, 140\); extra tabs awake per round: 7, 7, 7/);
   assert.match(text, /PER TAB {2}20 MiB/);
+  assert.match(text, /EXTRA +of the extra tabs in round 1: 6 with an open connection, 1 that came from a form/);
 });
 
 test("the same tabs awake in both gives no cost per tab, and sleeps that never stop aren't settled", async () => {

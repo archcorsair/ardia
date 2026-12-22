@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir, totalmem } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -389,15 +389,22 @@ export async function run(app, { subjects = SUBJECTS, expect = "any", waitMs, wa
   }
 }
 
-function mainProcess(pids) {
-  return pids.find((pid) => {
+export function processesIn(folder, proc = "/proc") {
+  const found = [];
+  for (const name of readdirSync(proc)) {
+    if (!/^\d+$/.test(name)) continue;
+    let command;
     try {
-      const words = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
-      return ["ardia", "chrome"].includes(basename(readlinkSync(`/proc/${pid}/exe`))) && !words.some((word) => word.startsWith("--type="));
+      command = readFileSync(`${proc}/${name}/cmdline`, "utf8").replaceAll("\0", " ").trim();
     } catch {
-      return false;
+      continue;
     }
-  });
+    if (!command.startsWith(`${folder}/`)) continue;
+    const program = basename(command.slice(folder.length + 1).split(" ")[0]);
+    const type = /--type=([\w-]+)/.exec(command)?.[1] ?? (program.includes("crashpad") ? "crash handler" : "browser");
+    found.push({ pid: Number(name), type, extension: command.includes("--extension-process"), command });
+  }
+  return found;
 }
 
 export function readings(pid) {
@@ -500,7 +507,8 @@ export async function launch(options, smoke) {
       dataDir,
       out,
       call,
-      mainPid: () => mainProcess(family.pids()),
+      processes: () => processesIn(layout.runtime),
+      mainPid: () => processesIn(layout.runtime).find(({ type }) => type === "browser")?.pid,
       pids: () => family.pids(),
       settings: set,
       note,
@@ -522,7 +530,7 @@ export async function launch(options, smoke) {
         return answer?.results?.[0]?.outcomes?.[tab] ?? JSON.stringify(answer).slice(0, 200);
       },
       stuck: async (beat) => {
-        const pid = mainProcess(family.pids());
+        const pid = processesIn(layout.runtime).find(({ type }) => type === "browser")?.pid;
         if (!pid) return;
         const seen = [];
         for (let i = 0; i < 10; i += 1) {

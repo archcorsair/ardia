@@ -104,16 +104,6 @@ export function xwaylandWindows(tree) {
   return found;
 }
 
-function gpuProcess(pids) {
-  for (const pid of pids) {
-    try {
-      const command = readFileSync(`/proc/${pid}/cmdline`, "utf8");
-      if (command.includes("--type=gpu-process")) return { pid, command: command.replaceAll("\0", " ") };
-    } catch {}
-  }
-  return null;
-}
-
 function threads(pid) {
   const found = {};
   try {
@@ -259,7 +249,7 @@ async function watch({ smoke, options, print }) {
     let shown = fronts.at(-1).name;
     const point = await pointOf(shown);
 
-    const gpu = () => gpuProcess(app.pids());
+    const gpu = () => app.processes().find(({ type }) => type === "gpu-process") ?? null;
     let graphics = await until(gpu, 60_000, "Ardia has no graphics process");
     const dog = threads(graphics.pid);
     const chosen = [...graphics.command.matchAll(/--(use-gl|use-angle|disable-gpu[\w-]*|gpu-preferences)(=\S+)?/g)].map(([, name, value]) => (name === "gpu-preferences" ? null : `${name}${value ?? ""}`)).filter(Boolean);
