@@ -50,9 +50,10 @@ pub fn restore(options: &mut WindowOptions, saved: &BrowserWindow, cx: &App) {
     let Some(WindowBounds::Windowed(mut bounds)) = options.window_bounds else {
         return;
     };
-    if saved.frame.is_some() && cx.compositor_name() == super::WAYLAND_COMPOSITOR {
-        bounds = Bounds::centered(None, bounds.size, cx);
-    } else if saved.frame.is_some() {
+    let has_frame = saved.frame.as_ref().is_some_and(Frame::is_valid);
+    if has_frame && cx.compositor_name() == super::WAYLAND_COMPOSITOR {
+        bounds.origin = Default::default();
+    } else if has_frame {
         let displays = cx.displays();
         let shapes: Vec<Display> = displays
             .iter()
@@ -68,6 +69,7 @@ pub fn restore(options: &mut WindowOptions, saved: &BrowserWindow, cx: &App) {
         if let Some((index, fitted)) = fit_on_displays(fit_rect(bounds), &shapes, primary) {
             bounds = pixel_bounds(fitted);
             options.display_id = Some(displays[index].id());
+            options.restore_position = true;
         }
     }
     options.window_bounds = Some(if saved.maximized {
@@ -198,14 +200,21 @@ mod tests {
             ProfileId::default_profile(),
             0,
         );
-        saved.frame = placement(WindowBounds::Windowed(bounds())).map(|(frame, _)| frame);
-        saved.maximized = true;
+
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds())),
             ..WindowOptions::default()
         };
         cx.update(|cx| {
+            for frame in [None, Some(Frame::default())] {
+                saved.frame = frame;
+                restore(&mut options, &saved, cx);
+                assert!(!options.restore_position);
+            }
+            saved.frame = placement(WindowBounds::Windowed(bounds())).map(|(frame, _)| frame);
+            saved.maximized = true;
             restore(&mut options, &saved, cx);
+            assert!(options.restore_position);
             assert_eq!(
                 options.display_id,
                 cx.primary_display().map(|display| display.id())
@@ -235,6 +244,7 @@ mod tests {
             };
             cx.update(|cx| {
                 restore(&mut options, &saved, cx);
+                assert!(options.restore_position);
                 let primary = cx.primary_display().expect("a display");
                 assert_eq!(options.display_id, Some(primary.id()));
                 let placed = options.window_bounds.expect("placed").get_bounds();

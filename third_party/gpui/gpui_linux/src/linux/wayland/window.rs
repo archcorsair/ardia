@@ -775,7 +775,7 @@ mod placement_tests {
     fn tiling_keeps_the_normal_size_even_when_leaving_maximized() {
         let original = gpui::size(px(1064.), px(684.));
         let requested = gpui::size(px(840.), px(1050.));
-        for edges in 0..16 {
+        for edges in 0u32..16 {
             let tiling = Tiling {
                 top: edges & 1 != 0,
                 bottom: edges & 2 != 0,
@@ -783,23 +783,30 @@ mod placement_tests {
                 right: edges & 8 != 0,
             };
             for unmaximized in [false, true] {
-                let mut normal = Bounds::new(Point::default(), original);
-                let mut configure = InProgressConfigure {
-                    size: Some(requested),
-                    fullscreen: false,
-                    maximized: false,
-                    resizing: false,
-                    visibility: WindowVisibility::Visible,
-                    tiling,
-                };
-                configure.resolve_size(unmaximized, px(0.), &mut normal);
-                if edges != 0 {
-                    assert_eq!(configure.size, Some(requested));
-                    assert_eq!(normal.size, original);
-                } else {
-                    let expected = if unmaximized { original } else { requested };
+                for inset in [0., 8.] {
+                    let mut normal = Bounds::new(Point::default(), original);
+                    let mut configure = InProgressConfigure {
+                        size: Some(requested),
+                        fullscreen: false,
+                        maximized: false,
+                        resizing: false,
+                        visibility: WindowVisibility::Visible,
+                        tiling,
+                    };
+                    configure.resolve_size(unmaximized, px(inset), &mut normal);
+                    let horizontal = 2 - (edges & 12).count_ones();
+                    let vertical = 2 - (edges & 3).count_ones();
+                    let outer = gpui::size(
+                        requested.width + px(inset * horizontal as f32),
+                        requested.height + px(inset * vertical as f32),
+                    );
+                    let expected = if unmaximized && edges == 0 {
+                        original
+                    } else {
+                        outer
+                    };
                     assert_eq!(configure.size, Some(expected));
-                    assert_eq!(normal.size, expected);
+                    assert_eq!(normal.size, if edges == 0 { expected } else { original });
                 }
             }
         }

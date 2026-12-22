@@ -32,6 +32,7 @@ mod linux_host {
     };
     use x11rb::{
         connection::Connection,
+        properties::{WmSizeHints, WmSizeHintsSpecification},
         protocol::{
             Event,
             shape::{self, ConnectionExt as _},
@@ -433,6 +434,7 @@ mod linux_host {
                 "attached_linux: placement checks skipped, a window manager places windows here"
             );
         } else {
+            initial_window_hints_match_the_requested_placement(&platform, &engine);
             a_window_opens_at_the_origin_it_asked_for(&host, &platform, &engine);
             a_window_moved_and_resized_at_once_reports_where_it_is(&host, &platform, &engine);
             maximized_and_fullscreen_windows_keep_their_normal_bounds(&host, &platform, &engine);
@@ -554,6 +556,7 @@ mod linux_host {
             kind: WindowKind::Normal,
             is_movable: true,
             app_owns_titlebar_drag: false,
+            restore_position: false,
             is_resizable: true,
             is_minimizable: true,
             focus: true,
@@ -578,11 +581,20 @@ mod linux_host {
         id: u64,
         params: WindowParams,
     ) -> (Box<dyn PlatformWindow>, xproto::Window) {
+        let (mut window, xid) = unmapped_window(platform, id, params);
+        window.map_window().expect("the window maps");
+        (window, xid)
+    }
+
+    fn unmapped_window(
+        platform: &Rc<dyn Platform>,
+        id: u64,
+        params: WindowParams,
+    ) -> (Box<dyn PlatformWindow>, xproto::Window) {
         let handle = WindowHandle::<Blank>::new(WindowId::from(id)).into();
-        let mut window = platform
+        let window = platform
             .open_window(handle, params)
             .expect("an attached platform opens windows");
-        window.map_window().expect("the window maps");
         let xid = match window.window_handle().map(|handle| handle.as_raw()) {
             Ok(RawWindowHandle::Xcb(handle)) => handle.window.get(),
             Ok(RawWindowHandle::Xlib(handle)) => handle.window as u32,
@@ -2018,6 +2030,62 @@ mod linux_host {
         host.pump_for(Duration::from_millis(20));
     }
 
+    fn initial_window_hints_match_the_requested_placement(
+        platform: &Rc<dyn Platform>,
+        engine: &RustConnection,
+    ) {
+        let placements = [
+            (WindowKind::Normal, false),
+            (WindowKind::Floating, false),
+            (WindowKind::Normal, true),
+        ];
+        for (index, (kind, restore_position)) in placements.into_iter().enumerate() {
+            let params = WindowParams {
+                kind,
+                restore_position,
+                bounds: Bounds::new(point(px(120.), px(90.)), size(px(800.), px(600.))),
+                ..window_params()
+            };
+            let (window, xid) = unmapped_window(platform, 114 + index as u64, params);
+            let hints = WmSizeHints::get_normal_hints(engine, xid)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .unwrap();
+            if !restore_position {
+                assert!(hints.position.is_none());
+                assert_eq!(hints.win_gravity, None);
+                continue;
+            }
+            let [x, y, _, _] = device_bounds(window.as_ref());
+            assert!(
+                matches!(hints.position, Some((WmSizeHintsSpecification::ProgramSpecified, left, top)) if (left, top) == (x, y))
+            );
+            assert_eq!(hints.win_gravity, Some(xproto::Gravity::STATIC));
+            window.zoom();
+            assert!(!is_viewable(engine, xid));
+            let reply = engine
+                .get_property(
+                    false,
+                    xid,
+                    atom(engine, b"_NET_WM_STATE"),
+                    xproto::AtomEnum::ATOM,
+                    0,
+                    u32::MAX,
+                )
+                .unwrap()
+                .reply()
+                .unwrap();
+            let states: Vec<_> = reply.value32().unwrap().collect();
+            for name in [
+                b"_NET_WM_STATE_MAXIMIZED_VERT",
+                b"_NET_WM_STATE_MAXIMIZED_HORZ",
+            ] {
+                assert!(states.contains(&atom(engine, name)));
+            }
+        }
+    }
+
     fn maximized_and_fullscreen_windows_keep_their_normal_bounds(
         host: &PollLoop,
         platform: &Rc<dyn Platform>,
@@ -2040,6 +2108,7 @@ mod linux_host {
                 let (window, xid) = open_window(platform, id);
                 host.pump_until(|| is_viewable(engine, xid), "the window to map");
                 let normal = window.bounds();
+                let initial = device_bounds(window.as_ref());
                 let enlarged = [0, 0, 1050, 800];
                 if resize_first {
                     place(engine, xid, enlarged);
@@ -2069,6 +2138,28 @@ mod linux_host {
                     wrap(normal),
                     "resize first {resize_first}"
                 );
+
+                if resize_first && window.is_maximized() {
+                    let window: Rc<dyn PlatformWindow> = Rc::from(window);
+                    let weak = Rc::downgrade(&window);
+                    let observed = Rc::new(RefCell::new(Vec::new()));
+                    let moves = observed.clone();
+                    window.on_moved(Box::new(move || {
+                        moves
+                            .borrow_mut()
+                            .push(weak.upgrade().unwrap().window_bounds());
+                    }));
+                    place(engine, xid, initial);
+                    engine
+                        .delete_property(xid, atom(engine, b"_NET_WM_STATE"))
+                        .unwrap();
+                    engine.sync().unwrap();
+                    host.pump_until(
+                        || window.window_bounds() == WindowBounds::Windowed(normal),
+                        "the window to return to its normal size",
+                    );
+                    assert_eq!(*observed.borrow(), [WindowBounds::Windowed(normal)]);
+                }
             }
         }
     }

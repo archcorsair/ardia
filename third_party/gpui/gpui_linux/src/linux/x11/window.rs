@@ -809,7 +809,7 @@ impl X11WindowState {
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size();
             let mut size_hints = WmSizeHints::new();
-            if matches!(params.kind, WindowKind::Normal | WindowKind::Floating) {
+            if params.restore_position {
                 size_hints.position = Some((
                     WmSizeHintsSpecification::ProgramSpecified,
                     bounds.origin.x.0,
@@ -1043,8 +1043,7 @@ impl X11Window {
             frame_demand: Rc::default(),
         };
 
-        let state = ptr.state.borrow_mut();
-        ptr.set_wm_properties(state)?;
+        ptr.read_wm_properties(&mut ptr.state.borrow_mut())?;
 
         Ok(Self(ptr))
     }
@@ -1160,11 +1159,16 @@ impl X11WindowStatePtr {
     }
 
     pub fn property_notify(&self, event: xproto::PropertyNotifyEvent) -> anyhow::Result<()> {
-        let state = self.state.borrow_mut();
+        let mut state = self.state.borrow_mut();
         if event.atom == state.atoms._NET_WM_STATE {
             let was_fullscreen = state.fullscreen;
-            self.set_wm_properties(state)?;
-            if self.state.borrow().fullscreen != was_fullscreen {
+            let maximized_changed = self.read_wm_properties(&mut state)?;
+            let fullscreen_changed = state.fullscreen != was_fullscreen;
+            drop(state);
+            if maximized_changed {
+                self.notify_moved();
+            }
+            if fullscreen_changed {
                 self.notify_resize();
             }
         } else if event.atom == state.atoms._GTK_EDGE_CONSTRAINTS {
@@ -1198,10 +1202,7 @@ impl X11WindowStatePtr {
         Ok(())
     }
 
-    fn set_wm_properties(
-        &self,
-        mut state: std::cell::RefMut<X11WindowState>,
-    ) -> anyhow::Result<()> {
+    fn read_wm_properties(&self, state: &mut X11WindowState) -> anyhow::Result<bool> {
         let reply = get_reply(
             || "X11 GetProperty for _NET_WM_STATE failed.",
             self.xcb.get_property(
@@ -1252,20 +1253,7 @@ impl X11WindowStatePtr {
             set_wm_hints_urgency(&self.xcb, self.x_window, false);
         }
 
-        // Maximized changes without a geometry change get no ConfigureNotify, so report them as a move.
-        // This ignores `hidden`, since minimizing shouldn't notify bounds observers.
-        let maximized_changed =
-            (state.maximized_vertical && state.maximized_horizontal) != was_maximized;
-        drop(state);
-        if maximized_changed {
-            let callback = self.callbacks.borrow_mut().moved.take();
-            if let Some(mut fun) = callback {
-                fun();
-                self.callbacks.borrow_mut().moved = Some(fun);
-            }
-        }
-
-        Ok(())
+        Ok((state.maximized_vertical && state.maximized_horizontal) != was_maximized)
     }
 
     pub fn add_child(&self, child: xproto::Window) {
@@ -1472,9 +1460,12 @@ impl X11WindowStatePtr {
             state.bounds.origin = origin;
             moved
         };
-        if !moved {
-            return;
+        if moved {
+            self.notify_moved();
         }
+    }
+
+    fn notify_moved(&self) {
         let callback = self.callbacks.borrow_mut().moved.take();
         if let Some(mut fun) = callback {
             fun();
@@ -1483,17 +1474,17 @@ impl X11WindowStatePtr {
     }
 
     pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
-        let state = self.state.borrow_mut();
+        let mut state = self.state.borrow_mut();
         let root = state.x_root_window;
         let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
         let is_resize = bounds.size != state.bounds.size;
         let origin_request = self.xcb.translate_coordinates(self.x_window, root, 0, 0);
         let extent_request = self.xcb.get_geometry(self.x_window);
-        if is_resize {
-            self.set_wm_properties(state)?;
+        let maximized_changed = if is_resize {
+            self.read_wm_properties(&mut state).log_err()
         } else {
-            drop(state);
-        }
+            Some(false)
+        };
         let gpu_size = render_extent(extent_request);
         let origin_on_screen = get_reply(
             || "X11 TranslateCoordinates to the root window failed.",
@@ -1507,49 +1498,40 @@ impl X11WindowStatePtr {
             Ok(Point::new(i32::from(reply.dst_x), i32::from(reply.dst_y)))
         })
         .log_err();
-        let (content_size, scale_factor) = {
-            let mut state = self.state.borrow_mut();
-
-            match origin_on_screen {
-                Some(origin) => {
-                    state.bounds = Bounds {
-                        origin: origin.map(|f| px(f as f32 / state.scale_factor)),
-                        size: bounds.size,
-                    };
-                }
-                None if is_resize => state.bounds.size = bounds.size,
-                None => state.bounds = bounds,
+        match origin_on_screen {
+            Some(origin) => {
+                state.bounds = Bounds {
+                    origin: origin.map(|f| px(f as f32 / state.scale_factor)),
+                    size: bounds.size,
+                };
             }
-
-            if !state.fullscreen
-                && !state.maximized_vertical
-                && !state.maximized_horizontal
-                && !state.hidden
-            {
-                state.restore_bounds = state.bounds;
-            }
-
-            let gpu_size = gpu_size?;
-            if let Some(renderer) = &mut state.renderer {
-                renderer.update_drawable_size(gpu_size);
-            }
-            let result = (state.content_size(), state.scale_factor);
-            if let Some(value) = state.last_sync_counter.take() {
-                check_reply(
-                    || "X11 sync SetCounter failed.",
-                    sync::set_counter(&self.xcb, state.counter_id, value),
-                )?;
-            }
-            result
-        };
-
-        let mut callbacks = self.callbacks.borrow_mut();
-        if let Some(ref mut fun) = callbacks.resize {
-            fun(content_size, scale_factor)
+            None if is_resize => state.bounds.size = bounds.size,
+            None => state.bounds = bounds,
         }
 
-        if !is_resize && let Some(ref mut fun) = callbacks.moved {
-            fun();
+        if maximized_changed.is_some()
+            && !state.fullscreen
+            && !state.maximized_vertical
+            && !state.maximized_horizontal
+            && !state.hidden
+        {
+            state.restore_bounds = state.bounds;
+        }
+
+        let gpu_size = gpu_size?;
+        if let Some(renderer) = &mut state.renderer {
+            renderer.update_drawable_size(gpu_size);
+        }
+        if let Some(value) = state.last_sync_counter.take() {
+            check_reply(
+                || "X11 sync SetCounter failed.",
+                sync::set_counter(&self.xcb, state.counter_id, value),
+            )?;
+        }
+        drop(state);
+        self.notify_resize();
+        if !is_resize || maximized_changed == Some(true) {
+            self.notify_moved();
         }
         crate::fast::popup_host::x11::moved(self);
 
