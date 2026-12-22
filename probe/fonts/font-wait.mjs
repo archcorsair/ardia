@@ -84,7 +84,7 @@ async function start({ smoke, layout, dataDir, home, display, dev, out }) {
     if (tries > 200) throw new Error("the app's process never paused for the trace");
     await pause(20);
   }
-  const trace = spawn("sudo", ["-n", "env", "BPFTRACE_MAX_STRLEN=160", "bpftrace", "-q", "-B", "line", process.env.TRACE, String(proc.pid), String(dev)], { stdio: ["ignore", "pipe", "pipe"] });
+  const trace = spawn("sudo", ["-n", ...(process.env.TRACE.endsWith(".py") ? ["python3", "-I"] : ["env", "BPFTRACE_MAX_STRLEN=160", "bpftrace", "-q", "-B", "line"]), process.env.TRACE, String(proc.pid), String(dev)], { stdio: ["ignore", "pipe", "pipe"] });
   let traced = "";
   let traceSaid = "";
   let traceEnded = false;
@@ -122,6 +122,7 @@ async function start({ smoke, layout, dataDir, home, display, dev, out }) {
       process.kill(-proc.pid, "SIGKILL");
     } catch {}
     spawnSync("sudo", ["-n", "pkill", "-INT", "-x", "bpftrace"]);
+    spawnSync("sudo", ["-n", "pkill", "-INT", "-f", "[s]ampler\\.py"]);
     for (let tries = 0; !traceEnded && tries < 100; tries += 1) await pause(100);
     writeFileSync(`${out}.trace`, traced);
     writeFileSync(`${out}.log`, log);

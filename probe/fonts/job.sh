@@ -38,15 +38,10 @@ file = os.open(sys.argv[1], os.O_RDONLY); os.posix_fadvise(file, 0, 0, os.POSIX_
 view = mmap.mmap(file, 0, prot=mmap.PROT_READ); start = time.monotonic(); view[0]; took = (time.monotonic() - start) * 1000
 print(f"one page fault on the slow font disk takes {took:.1f} ms"); sys.exit(0 if took > 2 else 3)
 PY
-starts() {
-  sleep 60 & local sleeper=$! log=$work/trace.log
-  timeout -k 10 -s INT 15 sudo env BPFTRACE_MAX_STRLEN=160 bpftrace -q -B line "$1" "$sleeper" 1 > "$log" 2>&1 || true
-  kill "$sleeper"; grep -q READY "$log" || { echo "NOTE  $(basename "$1") doesn't start here:"; grep -A1 ERROR "$log" | cut -c1-220 | awk 'NR <= 12'; return 1; }
-}
 bpftrace --version
-export TRACE=$here/trace.bt
-starts "$TRACE" || { TRACE=$here/trace-numbers.bt; starts "$TRACE" || { echo "NO RESULT  the kernel trace doesn't start"; exit 3; }; }
-starts "$here/../lost-work/memory-trace.bt" && echo "the #13338 trace starts too" || true
+disk=$(mountpoint -d /usr/share/fonts); device=$((${disk%:*} * 1048576 + ${disk#*:}))
+TRACE=$(bash "$here/pick-tool.sh" "$device") || { echo "NO RESULT  no tool gives the right answer here"; exit 3; }
+export TRACE
 echo "set up $(date -u +%T)"
 status=0
 XDG_DATA_HOME="$work/share" XDG_RUNTIME_DIR="$(mkdir -m 700 "$work/run"; mkdir "$work/share"; echo "$work/run")" \
