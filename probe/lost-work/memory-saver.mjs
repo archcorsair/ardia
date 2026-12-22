@@ -587,7 +587,15 @@ export async function launch(options, smoke) {
       ended: () => exit,
       quit: async () => {
         await call("quit").catch(() => {});
-        for (let tries = 0; tries < 300 && processesIn(layout.runtime).length; tries += 1) await pause(200);
+        let leaves = 0;
+        for (let tries = 0; tries < 60 && processesIn(layout.runtime).length; tries += 1) {
+          await pause(2_000);
+          if (tries < 1 || !processesIn(layout.runtime).length || exit) continue;
+          writeFileSync(join(out, `quit-asks-${leaves + 1}.png`), smoke.encodePng(capture()));
+          smoke.keysX11(display, "Return");
+          leaves += 1;
+        }
+        note("quit", { pressedLeave: leaves });
         return processesIn(layout.runtime).length === 0;
       },
       kill: async () => {

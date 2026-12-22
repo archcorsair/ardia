@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -209,13 +210,14 @@ export async function session({ label, app: folder, how, options, smoke, startAp
 }
 
 async function main() {
-  const options = { out: null, repo: process.cwd() };
+  const options = { out: null, repo: process.cwd(), only: null };
   const apps = [];
   const words = process.argv.slice(2);
   while (words.length) {
     const word = words.shift();
     if (word === "--out") options.out = resolve(words.shift());
     else if (word === "--repo") options.repo = resolve(words.shift());
+    else if (word === "--only") options.only = words.shift();
     else apps.push(word.split("="));
   }
   if (!options.out || !apps.length || apps.some(([, folder]) => !folder)) {
@@ -223,17 +225,29 @@ async function main() {
     process.exit(64);
   }
   mkdirSync(options.out, { recursive: true });
+  const saved = (label, how) => join(options.out, `result-${label}-${how}.json`);
+  if (options.only) {
+    const [label, folder] = apps[0];
+    const smoke = await import(pathToFileURL(join(options.repo, "scripts/linux/smoke-gpui.mjs")).href);
+    const result = await session({ label, app: resolve(folder), how: options.only, options, smoke, startApp: (run) => run(), print: console.log });
+    writeFileSync(saved(label, options.only), JSON.stringify(result));
+    process.exit(0);
+  }
   const report = join(options.out, "restart.txt");
   writeFileSync(report, "");
   const print = (line) => (console.log(line), appendFileSync(report, `${line}\n`));
-  const smoke = await import(pathToFileURL(join(options.repo, "scripts/linux/smoke-gpui.mjs")).href);
-  let last = Promise.resolve();
-  const startApp = (run) => {
-    const turn = last.then(run);
-    last = turn.catch(() => {});
-    return turn;
-  };
-  const results = await Promise.all(apps.flatMap(([label, folder]) => ["quit", "kill"].map((how) => session({ label, app: resolve(folder), how, options, smoke, startApp, print }))));
+  const alone = apps.flatMap(([label, folder]) => ["quit", "kill"].map((how) => ({ label, folder, how })));
+  const results = await Promise.all(alone.map(async ({ label, folder, how }, at) => {
+    await pause(at * 10_000);
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "--out", options.out, "--repo", options.repo, "--only", how, `${label}=${folder}`], { stdio: ["ignore", "pipe", "pipe"] });
+    let said = "";
+    for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", (chunk) => (said += chunk));
+    const code = await new Promise((done) => child.on("close", done));
+    for (const line of said.trimEnd().split("\n")) print(line);
+    if (code === 0) return JSON.parse(readFileSync(saved(label, how), "utf8"));
+    print(`NO RESULT  ${label}, ${how}: its test process ended with ${code}`);
+    return { label, how, lost: null, lines: [] };
+  }));
   print("\n| App | Ended by | Page | Place | After the restart | Leave warning when it slept | Counted as used | Slept | Opened again | Result |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
   for (const { lines } of results) for (const line of lines.filter((one) => one.startsWith("|"))) print(line);
   for (const { label, how, lost } of results) print(`ANSWER  ${label}, ${how}: ${lost === null ? "no result" : lost ? `${lost} places lost text to the sleep` : "no text was lost to the sleep"}`);
