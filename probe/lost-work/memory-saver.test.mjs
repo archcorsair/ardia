@@ -18,6 +18,8 @@ export class FakeApp {
     this.next = 0;
   }
   async load(tab, method = "GET", path = new URL(tab.url).pathname) {
+    tab.loads = (tab.loads ?? 0) + 1;
+    if (this.hangs?.(tab.name, tab.loads)) return;
     const origin = new URL(tab.url).origin;
     const answer = await fetch(origin + path, { method });
     const html = await answer.text();
@@ -86,7 +88,7 @@ export class FakeApp {
   async activate(id) { await this.show(id); }
   async reload(id) {
     const tab = this.rows.find((row) => row.id === id);
-    this.discard(tab);
+    if (tab.page) this.discard(tab);
     tab.asleep = false;
     if (this.losesDrafts) this.storage.clear();
     await this.load(tab);
@@ -125,11 +127,12 @@ export class FakeApp {
   }
   async shot() {}
   async stuck(beat) { this.stucks.push(beat); }
+  async saveStuck(why, extra) { (this.saves ??= []).push({ why, extra }); }
 }
 
 async function drive(fake, extra = {}) {
   const lines = [];
-  const result = await run(fake, { waitMs: 3_000, beatMs: 40, keep: 4, print: (line) => lines.push(line), note() {}, settleMs: 300, pollMs: 20, answerMs: 300, menuMs: 300, updateMs: 30, stepMs: 20, ...extra });
+  const result = await run(fake, { waitMs: 3_000, beatMs: 40, keep: 4, print: (line) => lines.push(line), note() {}, settleMs: 300, pollMs: 20, answerMs: 300, menuMs: 300, lateMs: 300, loading: { noteMs: 100, firstMs: 300, againMs: 300, pollMs: 10 }, updateMs: 30, stepMs: 20, ...extra });
   const verdicts = Object.fromEntries(lines.map((line) => /^(KEPT|LOST|SAFE|GONE|SLEPT|AWAKE)\s+(\S+)/.exec(line)).filter(Boolean).map(([, verdict, name]) => [name, verdict]));
   for (const tab of fake.rows) if (tab.page) fake.discard(tab);
   return { ...result, lines, verdicts, text: lines.join("\n") };
@@ -247,6 +250,30 @@ test("the small rules", () => {
   assert.throws(() => parseArgs(["--out", "x"]), /--app or --package/);
   assert.equal(parseArgs(["--app", "a", "--out", "b", "--env", "A=b=c"]).env.A, "b=c");
 });
+});
+
+test("a page that doesn't load is named, saved while it hangs, and fails the run", async () => {
+  const kept = { sleeps: (name) => !PROTECTED.has(name) };
+  const with_ = (hangs) => Object.assign(new FakeApp(kept), { hangs });
+  const fine = await drive(new FakeApp(kept), { expect: "kept" });
+  assert.match(fine.text, /^EVERY PAGE LOADED {2}\d+ openings/m);
+  const [never, first, draft, later] = await Promise.all([
+    (async () => { const fake = with_((name) => name === "lock"); const lines = []; const error = await run(fake, { waitMs: 3_000, beatMs: 40, keep: 4, print: (line) => lines.push(line), note() {}, loading: { noteMs: 50, firstMs: 150, againMs: 150, pollMs: 10 } }).catch((caught) => caught); for (const tab of fake.rows) if (tab.page) fake.discard(tab); return { fake, error, text: lines.join("\n") }; })(),
+    (async () => { const fake = with_((name, load) => name === "plain" && load === 1); return { fake, ...(await drive(fake, { expect: "kept" })) }; })(),
+    (async () => { const fake = with_((name, load) => name === "draft" && load > 1); return { fake, ...(await drive(fake, { expect: "kept" })) }; })(),
+    (async () => { const fake = with_((name, load) => name === "plain-last" && load > 1); return { fake, ...(await drive(fake, { expect: "kept" })) }; })(),
+  ]);
+  assert.match(never.error.message, /lock wasn't loaded after/);
+  assert.match(never.text, /^NOT LOADED {2}lock, opened/m);
+  assert.equal(never.fake.saves[0].why, "not-loaded-lock");
+  assert.equal(never.fake.saves[0].extra.server.lock.gets, 0);
+  assert.equal(first.code, 3, first.text);
+  assert.match(first.text, /^NOT EVERY PAGE LOADED {2}plain \(opened; only a second try loaded it\)$/m);
+  assert.equal(draft.code, 3, draft.text);
+  assert.match(draft.text, /^NOT EVERY PAGE LOADED {2}draft \(reloaded\)$/m);
+  assert.equal(later.code, 3, later.text);
+  assert.match(later.text, /^NOT EVERY PAGE LOADED {2}plain-last \(opened again\)$/m);
+  assert.ok(later.fake.saves.some(({ why }) => why === "not-loaded-plain-last"));
 });
 
 test("a silent Ardia is waited for and saved before anyone gives up", async () => {

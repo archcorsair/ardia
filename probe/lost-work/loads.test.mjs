@@ -3,11 +3,15 @@ import { test } from "node:test";
 import { summary, verdict } from "./loads.mjs";
 
 const page = (name, took, tries = 1) => ({ name, took, tries, notes: took > 20_000 ? ["note"] : [] });
-const run = (part, label, times, extra = {}) => ({ part, label, load: 1, failed: null, pages: times.map((took, at) => page(`p${at}`, took)), ...extra });
+const run = (part, label, times, extra = {}) => ({ part, label, load: 1, failed: null, pages: [12_345, ...times].map((took, at) => page(`p${at}`, took)), ...extra });
 
 test("each build gets a row for each part", () => {
   const lines = summary([run("one at a time", "a", [100, 300]), run("one at a time", "b", [], { pages: [page("x", 91_000, 2)] }), run("one at a time", "a", [200], { failed: "why" }), run("four at once", "a", [25_000])]);
-  assert.deepEqual(lines.slice(2), ["| one at a time | a | 2 | 3 | 200 | 300 | 300 | none | none | 1 |", "| one at a time | b | 1 | 1 | 91000 | 91000 | 91000 | x | x | 0 |", "| four at once | a | 1 | 1 | 25000 | 25000 | 25000 | p0 | none | 0 |"]);
+  assert.deepEqual(lines.slice(2), [
+    "| one at a time | a | 2 | 5 | 12345, 12345 | 200 | 300 | 300 | none | none | 1 |",
+    "| one at a time | b | 1 | 1 | 91000 | - | - | - | x | x | 0 |",
+    "| four at once | a | 1 | 2 | 12345 | 25000 | 25000 | 25000 | p1 | none | 0 |",
+  ]);
 });
 
 test("the slow page only counts as explained when one at a time is quick and four at once is slow", () => {

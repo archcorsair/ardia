@@ -16,11 +16,11 @@ builds keep opening 64 tabs each beside the measured one, like the round in whic
 
 const ALONE = "one at a time";
 const TOGETHER = "four at once";
-const timesOf = (runs) => runs.flatMap((run) => run.pages.map(({ took }) => took)).sort((a, b) => a - b);
+const timesOf = (runs) => runs.flatMap((run) => run.pages.slice(1).map(({ took }) => took)).sort((a, b) => a - b);
 const within = (times, part) => times[Math.min(times.length - 1, Math.floor(times.length * part))];
 
 export function summary(runs) {
-  const lines = ["| Driven | App | Loads | Pages loaded | Half within, ms | 95% within, ms | Slowest, ms | Not loaded after 20 s | Needed a second try | Loads that failed |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"];
+  const lines = ["| Driven | App | Loads | Pages loaded | First page after each launch, ms | The other pages: half within, ms | 95% within, ms | Slowest, ms | Not loaded after 20 s | Needed a second try | Loads that failed |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"];
   for (const part of [ALONE, TOGETHER]) {
     for (const label of [...new Set(runs.map((run) => run.label))]) {
       const mine = runs.filter((run) => run.label === label && run.part === part);
@@ -28,7 +28,7 @@ export function summary(runs) {
       const pages = mine.flatMap((run) => run.pages);
       const times = timesOf(mine);
       const names = (test) => pages.filter(test).map(({ name }) => name).join(", ") || "none";
-      lines.push(`| ${part} | ${label} | ${mine.length} | ${times.length} | ${within(times, 0.5) ?? "-"} | ${within(times, 0.95) ?? "-"} | ${times.at(-1) ?? "-"} | ${names(({ notes }) => notes?.length)} | ${names(({ tries }) => tries > 1)} | ${mine.filter(({ failed }) => failed).length} |`);
+      lines.push(`| ${part} | ${label} | ${mine.length} | ${pages.length} | ${mine.filter((run) => run.pages.length).map((run) => run.pages[0].took).join(", ") || "-"} | ${within(times, 0.5) ?? "-"} | ${within(times, 0.95) ?? "-"} | ${times.at(-1) ?? "-"} | ${names(({ notes }) => notes?.length)} | ${names(({ tries }) => tries > 1)} | ${mine.filter(({ failed }) => failed).length} |`);
     }
   }
   return lines;
@@ -128,6 +128,7 @@ async function main() {
       run.failed = error instanceof NoResult ? error.message : error.stack;
       print(`FAILED  ${where}: ${run.failed}`);
       await app?.shot("failure").catch(() => {});
+      if (app && !app.ended()) await app.saveStuck("failure");
     } finally {
       await app?.stop();
       await server.close();
@@ -151,6 +152,7 @@ async function main() {
   await Promise.all(beside);
   if (options.beside) print(`BESIDE  ${opened} pages were opened in other windows of both builds meanwhile`);
   for (const line of summary(runs)) print(line);
+  print("NOTE  the first page after each launch is left out of the times and the verdict: on a new profile it can wait 10 s for the ad blocker (#14538)");
   if (options.together) print(verdict(runs));
   print(`DONE  after ${((Date.now() - began) / 60_000).toFixed(1)} minutes`);
   process.exit(runs.some(({ failed }) => failed) ? 3 : 0);

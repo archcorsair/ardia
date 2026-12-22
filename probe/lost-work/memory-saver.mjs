@@ -89,7 +89,7 @@ export async function patiently({ what, ask, answers, save, again, tell = () => 
 const textOf = (command, args, ms) => new Promise((done) => execFile(command, args, { encoding: "utf8", timeout: ms, maxBuffer: 1 << 26 }, (error, stdout, stderr) => done(`${stdout}\n${stderr}\n${error ? `ENDED WITH  ${error.message.slice(0, 300)}` : ""}`)));
 const stackOf = (pid, all) => textOf("gdb", ["-q", "-batch", "-nx", "-p", String(pid), "-ex", all ? "thread apply all bt 60" : "bt 60", "-ex", "info sharedlibrary"], 90_000);
 
-async function evidence(app, { name, url, tab, asked, waitedMs }) {
+async function evidence(app, { name, url, tab, asked, server = () => null, waitedMs }) {
   const file = (path) => {
     try {
       return `${path}: ${readFileSync(`/proc/${path}`, "utf8").trim()}`;
@@ -98,7 +98,7 @@ async function evidence(app, { name, url, tab, asked, waitedMs }) {
     }
   };
   const found = {
-    name, url, waitedMs, serverSawRequests: asked(), tab: (await app.tabs().catch(() => [])).find(({ id }) => id === tab) ?? "not listed",
+    name, url, waitedMs, serverSawRequests: asked(), server: server(), tab: (await app.tabs().catch(() => [])).find(({ id }) => id === tab) ?? "not listed",
     machine: ["loadavg", "pressure/cpu", "pressure/memory", "pressure/io"].map(file),
     processes: (app.processes?.() ?? []).map(stateOf), log: app.log().replace(/\x1b\[[0-9;]*m/g, "").split("\n"),
   };
@@ -112,36 +112,42 @@ async function evidence(app, { name, url, tab, asked, waitedMs }) {
     }
     await app.shot(`not-loaded-${name}-after-${Math.round(waitedMs / 1000)}s`).catch(() => {});
   }
+  await app.saveStuck?.(`not-loaded-${name}`, { name, url, waitedMs, serverSawRequests: found.serverSawRequests, server: found.server });
   const pages = found.processes.filter(({ type }) => type === "renderer").map(({ state }) => state?.[0]).join("");
   return `${name} wasn't loaded after ${(waitedMs / 1000).toFixed(0)} s; the server saw ${found.serverSawRequests ?? "an unknown number of"} requests for it; the tab says ${found.tab.page ?? found.tab}; states of the page processes: ${pages || "none"}; ${found.machine[0]}`;
 }
 
-export async function loadPage(app, { name, url, open, loaded, asked = () => null, noteMs = 20_000, firstMs = 90_000, againMs = 90_000, pollMs = 100 }) {
+export async function loadPage(app, { name, url, open, loaded, asked = () => null, server, noteMs = 20_000, firstMs = 90_000, againMs = 90_000, pollMs = 100 }) {
   const from = Date.now();
   const tab = await open();
   const notes = [];
+  let pausedMs = 0;
+  const look = async () => {
+    const at = Date.now();
+    notes.push(await evidence(app, { name, url, tab, asked, server, waitedMs: at - from - pausedMs }));
+    pausedMs += Date.now() - at;
+  };
   const wait = async (ms, notedAt) => {
-    const began = Date.now();
+    const began = Date.now() - pausedMs;
     for (;;) {
       const found = await loaded();
       if (found) return found;
       app.check();
-      const waited = Date.now() - began;
-      if (notedAt && !notes.length && waited >= notedAt) notes.push(await evidence(app, { name, url, tab, asked, waitedMs: Date.now() - from }));
+      const waited = Date.now() - began - pausedMs;
+      if (notedAt && !notes.length && waited >= notedAt) await look();
       if (waited > ms) return null;
       await pause(pollMs);
     }
   };
   let report = await wait(firstMs, noteMs);
-  if (report) return { tab, report, took: Date.now() - from, tries: 1, notes };
-  notes.push(await evidence(app, { name, url, tab, asked, waitedMs: Date.now() - from }));
-  await app.saveStuck?.(`not-loaded-${name}`);
+  if (report) return { tab, report, took: Date.now() - from - pausedMs, tries: 1, notes };
+  await look();
   const again = Date.now();
   await app.reload(tab).catch(() => {});
   report = await wait(againMs);
   const summary = notes.at(-1);
   if (!report) throw new NoResult(`${notes.join(" || ")}; a second try didn't load it either`);
-  return { tab, report, took: Date.now() - from, secondTry: Date.now() - again, tries: 2, notes, summary };
+  return { tab, report, took: Date.now() - from - pausedMs, secondTry: Date.now() - again, tries: 2, notes, summary };
 }
 
 export function parseArgs(argv) {
@@ -243,7 +249,7 @@ export function leaveQuestion({ width, height, pixels }) {
   return white > 25_000 && white < 150_000;
 }
 
-export async function run(app, { subjects = SUBJECTS, expect = "any", waitMs, watchMs = 0, beatMs = 5_000, keep, print, note, settleMs = 200_000, pollMs = 10_000, answerMs = 20_000, menuMs = 30_000, label = "this build", updateMs, stepMs }) {
+export async function run(app, { subjects = SUBJECTS, expect = "any", waitMs, watchMs = 0, beatMs = 5_000, keep, print, note, settleMs = 200_000, pollMs = 10_000, answerMs = 20_000, menuMs = 30_000, lateMs = 50_000, loading = {}, label = "this build", updateMs, stepMs }) {
   const fronts = Array.from({ length: keep }, (_, index) => ({ name: `front-${index + 1}`, kind: "front" }));
   const pages = [...subjects, ...MENU_PAGES, ...fronts];
   const table = [];
@@ -253,13 +259,33 @@ export async function run(app, { subjects = SUBJECTS, expect = "any", waitMs, wa
   const front = fronts.at(-1).name;
   let beats = { sent: 0, missed: 0, timer: null };
   let slowest = null;
+  const notLoaded = [];
+  const openings = [];
+  const allFacts = () => Object.fromEntries(pages.map(({ name }) => [name, server.facts(name)]));
+  const load = async (name, how, openIt, loaded) => {
+    try {
+      const one = await loadPage(app, { name, url: server.url(name), open: openIt, loaded, asked: () => server.facts(name).gets, server: allFacts, ...loading });
+      openings.push({ name, took: one.took });
+      for (const line of one.notes) print(`SLOW LOAD  ${how}: ${line}`);
+      if (one.tries > 1) notLoaded.push(`${name} (${how}; only a second try loaded it)`);
+      return one.report;
+    } catch (error) {
+      if (!(error instanceof NoResult)) throw error;
+      notLoaded.push(`${name} (${how})`);
+      print(`NOT LOADED  ${name}, ${how}: ${error.message}`);
+      throw error;
+    }
+  };
   const until = async (test, ms, what) => {
     const limit = Date.now() + ms;
     for (;;) {
       const found = await test();
       if (found) return found;
       app.check();
-      if (Date.now() > limit) throw new NoResult(what);
+      if (Date.now() > limit) {
+        await app.saveStuck?.(what, { what, server: allFacts() });
+        throw new NoResult(what);
+      }
       await pause(Math.min(150, pollMs));
     }
   };
@@ -275,8 +301,8 @@ export async function run(app, { subjects = SUBJECTS, expect = "any", waitMs, wa
     return at;
   };
   const open = async (name) => {
-    tabs.set(name, await app.open(server.url(name)));
-    await until(() => server.reports(name, "loaded")[0], 60_000, `${name} never loaded`);
+    const openIt = async () => (tabs.set(name, await app.open(server.url(name))), tabs.get(name));
+    await load(name, "opened", openIt, () => server.reports(name, "loaded")[0]);
   };
   const use = async (name) => {
     const { kind } = server.page(name);
@@ -285,6 +311,30 @@ export async function run(app, { subjects = SUBJECTS, expect = "any", waitMs, wa
     started.set(name, await until(kindDone, 30_000, `a click on ${name} did nothing`));
   };
   const hear = async (mark, name) => {
+    const from = Date.now();
+    const quick = await hearQuickly(mark, name);
+    const resubmits = async () => /resubmission/i.test((await row(name))?.title ?? "");
+    if (quick || (await resubmits())) {
+      openings.push({ name, took: Date.now() - from });
+      return quick;
+    }
+    const heardMs = Date.now() - from;
+    print(`SLOW LOAD  opened again: ${await evidence(app, { name, url: server.url(name), tab: tabs.get(name), asked: () => server.facts(name).gets, server: allFacts, waitedMs: heardMs })}`);
+    const resumed = Date.now();
+    let answer = null;
+    while (!(answer = server.since(mark, name).at(-1)) && Date.now() - resumed < lateMs) {
+      app.check();
+      await pause(100);
+    }
+    const took = heardMs + Date.now() - resumed;
+    if (answer) openings.push({ name, took });
+    else {
+      notLoaded.push(`${name} (opened again)`);
+      print(`NOT LOADED  ${name}, opened again: no answer within ${(took / 1_000).toFixed(0)} s`);
+    }
+    return answer ?? null;
+  };
+  const hearQuickly = async (mark, name) => {
     const heard = () => server.since(mark, name).filter((report) => ["shown", "loaded"].includes(report.type)).at(-1);
     let answer = null;
     const wait = Date.now() + answerMs;
@@ -356,8 +406,8 @@ export async function run(app, { subjects = SUBJECTS, expect = "any", waitMs, wa
       if (kind === "draft") {
         const edited = started.get(name).id;
         try {
-          await app.reload(tabs.get(name));
-          started.set(name, await until(() => server.reports(name, "loaded").find((report) => report.id !== edited), 30_000, "it never came back from its reload"));
+          const again = async () => (await app.reload(tabs.get(name)), tabs.get(name));
+          started.set(name, await load(name, "reloaded", again, () => server.reports(name, "loaded").find((report) => report.id !== edited)));
           if (started.get(name).state !== "restored") throw new NoResult("a plain reload already lost its draft");
         } catch (error) {
           app.check();
@@ -489,7 +539,9 @@ export async function run(app, { subjects = SUBJECTS, expect = "any", waitMs, wa
     for (const line of table) print(line);
     print(`| draft, after Ardia restarts | ${label} | not tested | not tested | | |`);
     if (!proven) print("The table proves nothing: not every ordinary page went to sleep.");
-    return { code: !proven ? 3 : failures ? 1 : 0, missed: beats.missed };
+    const longest = openings.reduce((most, one) => (one.took > most.took ? one : most), { took: 0 });
+    print(notLoaded.length ? `NOT EVERY PAGE LOADED  ${notLoaded.join("; ")}` : `EVERY PAGE LOADED  ${openings.length} openings, the slowest ${longest.took} ms (${longest.name}); the first page after a launch can include 10 s of waiting for the ad blocker (#14538)`);
+    return { code: !proven || notLoaded.length ? 3 : failures ? 1 : 0, missed: beats.missed, notLoaded };
   } finally {
     await server.close();
   }
@@ -541,13 +593,13 @@ export async function launch(options, smoke) {
   let id = 0;
   let runtime = null;
   let saved = 0;
-  const saveStuck = async (why) => {
+  const saveStuck = async (why, extra = null) => {
     const base = join(out, "stuck", `${(saved += 1)}-${why.replace(/[^\w-]+/g, "-").slice(0, 60)}`);
     const processes = runtime ? processesIn(runtime) : [];
     const main = processes.find(({ type }) => type === "browser");
     const pages = processes.filter(({ type }) => type === "renderer").slice(0, 4);
     note("stuck-saved", { why, main: main?.pid });
-    writeFileSync(`${base}-processes.json`, JSON.stringify(processes.map(stateOf), null, 1));
+    writeFileSync(`${base}-processes.json`, JSON.stringify({ why, at: new Date().toISOString(), ...extra, processes: processes.map(stateOf) }, null, 1));
     writeFileSync(`${base}-log.txt`, stderr);
     const [list, ...stacks] = await Promise.all([
       textOf("ps", ["-eLo", "pid,tid,ppid,stat,pcpu,rss,wchan:32,comm"], 20_000),
