@@ -2384,6 +2384,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_window_question_is_cut_out_of_the_page_it_is_asked_over(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::alert::install_prompt_builder);
+        let browser = slotted_browser(cx);
+        let page = browser.host.measured_page_slots()[0].1;
+        let mut answer = browser
+            .handle
+            .update(cx, |_, window, cx| {
+                window.prompt(
+                    gpui::PromptLevel::Warning,
+                    "A program wants to control Ardia",
+                    None,
+                    &[
+                        gpui::PromptButton::new("Allow Once"),
+                        gpui::PromptButton::cancel("Don't Allow"),
+                    ],
+                    cx,
+                )
+            })
+            .expect("the window is open");
+        browser.redraw(cx);
+        cx.run_until_parked();
+        let holes = browser.host.measured_page_holes();
+        assert!(
+            holes.iter().any(|hole| {
+                hole.frame.x <= page.x
+                    && hole.frame.y <= page.y
+                    && hole.frame.x + hole.frame.width >= page.x + page.width
+                    && hole.frame.y + hole.frame.height >= page.y + page.height
+            }),
+            "the question covers {page:?}: {holes:?}"
+        );
+        assert_eq!(answer.try_recv(), Ok(None), "and nothing has answered it");
+    }
+
+    #[gpui::test]
     fn a_modal_sheet_covers_the_whole_page_so_the_page_cannot_be_pressed(
         cx: &mut gpui::TestAppContext,
     ) {
