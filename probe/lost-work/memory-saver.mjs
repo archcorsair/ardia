@@ -82,7 +82,12 @@ export async function loadPage(app, { name, url, open, loaded, asked = () => nul
     processes: (app.processes?.() ?? []).map(stateOf), log: app.log().replace(/\x1b\[[0-9;]*m/g, "").split("\n").slice(-300),
   };
   if (app.out) {
-    writeFileSync(join(app.out, `not-loaded-${name}.json`), JSON.stringify(failure, null, 1));
+    try {
+      mkdirSync(app.out, { recursive: true });
+      writeFileSync(join(app.out, `not-loaded-${name}.json`), JSON.stringify(failure, null, 1));
+    } catch (error) {
+      console.log(`NOTE  the evidence for ${name} couldn't be saved: ${error.message}`);
+    }
     await app.shot(`not-loaded-${name}`).catch(() => {});
   }
   const again = Date.now();

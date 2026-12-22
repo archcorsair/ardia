@@ -5,7 +5,7 @@ import { totalmem, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { NoResult, colourArea, keptOnMaximum, launch, pause, sleepReasons } from "./memory-saver.mjs";
+import { NoResult, colourArea, keptOnMaximum, launch, loadPage, pause, sleepReasons } from "./memory-saver.mjs";
 import { startColour, startPages } from "./pages.mjs";
 
 const USAGE = `usage: node memory-cost.mjs --without DIR --with DIR [--base DIR] [--names without=NAME,with=NAME] --out DIR [--repo DIR] [--rounds N] [--limit-minutes N]
@@ -73,6 +73,7 @@ export function totals(rows) {
 
 export async function side(app, pages, server, { ready = async () => {}, settleMs = 200_000, limitMs, floorMs = 600_000, pollMs = 10_000, patienceMs = 90_000, read = measure }) {
   const tabs = new Map();
+  const loads = [];
   const until = async (test, what) => {
     const limit = Date.now() + patienceMs;
     for (;;) {
@@ -84,8 +85,9 @@ export async function side(app, pages, server, { ready = async () => {}, settleM
     }
   };
   for (const { name, kind } of pages) {
-    tabs.set(name, await app.open(server.url(name)));
-    await until(() => server.reports(name, "loaded")[0], `${name} never loaded`);
+    const one = await loadPage(app, { name, url: server.url(name), open: () => app.open(server.url(name)), loaded: () => server.reports(name, "loaded")[0], asked: () => server.facts(name).gets, pollMs: Math.min(100, pollMs) });
+    tabs.set(name, one.tab);
+    loads.push({ name, took: one.took, tries: one.tries });
     if (kind === "untouched") continue;
     const at = await until(async () => colourArea(await app.capture(), startColour(server.page(name).index)), `${name} never reached the screen`);
     await app.click(at);
@@ -120,7 +122,7 @@ export async function side(app, pages, server, { ready = async () => {}, settleM
   }
   const after = seen.sort((a, b) => a.total - b.total)[1];
   const reasons = sleepReasons(app.log());
-  return { settled, before, after, awake: awake.map((name) => ({ name, why: reasons.get(tabs.get(name))?.at(-1) ?? "no line about this tab" })), opened: pages.length };
+  return { settled, loads, before, after, awake: awake.map((name) => ({ name, why: reasons.get(tabs.get(name))?.at(-1) ?? "no line about this tab" })), opened: pages.length };
 }
 
 export function pressure(meminfo, psi) {
@@ -316,6 +318,7 @@ async function main() {
         say(`${called(label)} ${opened} background tabs, ${slept} slept; ${mib(one.before.total)} before, ${mib(one.after.total)} after${one.settled ? "" : "; NOT SETTLED"}`);
         say(`   before: ${one.before.list}`);
         say(`   after:  ${one.after.list}`);
+        say(`   slowest page load ${Math.max(...one.loads.map(({ took }) => took))} ms, second tries: ${one.loads.filter(({ tries }) => tries > 1).map(({ name }) => name).join(", ") || "none"}`);
         say(`   kept in the background: ${one.awake.filter(({ name }) => !name.startsWith("newest")).map(({ name }) => name).join(", ") || "none"}`);
         if (!one.settled) throw new NoResult(`${called(label).trim()} was still putting tabs to sleep`);
       }
