@@ -423,8 +423,8 @@ export async function launch(options, smoke) {
   const out = resolve(options.out);
   mkdirSync(join(out, "stuck"), { recursive: true });
   const work = mkdtempSync(join(tmpdir(), "ardia-memory-saver-"));
-  const dataDir = join(work, "data");
-  const home = join(work, "home");
+  const dataDir = join(options.profile ?? work, "data");
+  const home = join(options.profile ?? work, "home");
   for (const dir of [dataDir, join(home, "Downloads")]) mkdirSync(dir, { recursive: true });
   const note = (event, extra = {}) => appendFileSync(join(out, "events.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), event, ...extra })}\n`);
   let stderr = "";
@@ -444,7 +444,7 @@ export async function launch(options, smoke) {
   try {
     const layout = options.pkg ? smoke.unpackPackage(options.pkg, mkdtempSync(join(work, "app-"))) : smoke.resolveAppLayout(options.app);
     smoke.checkLayout(layout, {});
-    smoke.seedSession(dataDir);
+    if (!options.profile || !existsSync(join(dataDir, "session.json"))) smoke.seedSession(dataDir);
     const marker = randomUUID();
     const base = { ...process.env, HOME: home, ARDIA_BACKGROUND: "1", ARDIA_DATA_DIR: dataDir, ARDIA_LOG: "info,ardia_app=debug", [smoke.RUN_MARKER]: marker, ...options.env };
     const { command, args, env } = smoke.displayLaunch({ xvfb: !options.xDisplay, noSandbox: options.noSandbox }, layout.launcher, options.xDisplay ? { ...base, DISPLAY: options.xDisplay } : base);
@@ -517,6 +517,22 @@ export async function launch(options, smoke) {
       log: () => stderr,
       capture,
       click: (at) => smoke.clickX11(display, at, 1),
+      key: (name) => smoke.keysX11(display, name),
+      ended: () => exit,
+      quit: async () => {
+        await call("quit").catch(() => {});
+        for (let tries = 0; tries < 300 && processesIn(layout.runtime).length; tries += 1) await pause(200);
+        return processesIn(layout.runtime).length === 0;
+      },
+      kill: async () => {
+        for (const { pid } of processesIn(layout.runtime)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {}
+        }
+        for (let tries = 0; tries < 100 && processesIn(layout.runtime).length; tries += 1) await pause(100);
+        return processesIn(layout.runtime).length === 0;
+      },
       shot: async (name) => writeFileSync(join(out, `${name}.png`), smoke.encodePng(capture())),
       open: async (url) => (await call("new_tab", { url })).tab,
       tabs: async () => {
