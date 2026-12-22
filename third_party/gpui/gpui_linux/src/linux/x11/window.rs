@@ -1480,11 +1480,7 @@ impl X11WindowStatePtr {
         let is_resize = bounds.size != state.bounds.size;
         let origin_request = self.xcb.translate_coordinates(self.x_window, root, 0, 0);
         let extent_request = self.xcb.get_geometry(self.x_window);
-        let maximized_changed = if is_resize {
-            self.read_wm_properties(&mut state).log_err()
-        } else {
-            Some(false)
-        };
+        let maximized_changed = self.read_wm_properties(&mut state).log_err();
         let gpu_size = render_extent(extent_request);
         let origin_on_screen = get_reply(
             || "X11 TranslateCoordinates to the root window failed.",

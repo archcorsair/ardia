@@ -2096,22 +2096,26 @@ mod linux_host {
             atom(engine, b"_NET_WM_STATE_MAXIMIZED_HORZ"),
         ];
         let fullscreen = [atom(engine, b"_NET_WM_STATE_FULLSCREEN")];
-        for (index, (atoms, wrap)) in [
+        let mut id = 120;
+        for (atoms, wrap) in [
             (&maximized[..], WindowBounds::Maximized as fn(_) -> _),
             (&fullscreen[..], WindowBounds::Fullscreen),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            for resize_first in [false, true] {
-                let id = 110 + index as u64 * 2 + u64::from(resize_first);
+        ] {
+            for (move_only, configure_first) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                id += 1;
                 let (window, xid) = open_window(platform, id);
                 host.pump_until(|| is_viewable(engine, xid), "the window to map");
                 let normal = window.bounds();
                 let initial = device_bounds(window.as_ref());
-                let enlarged = [0, 0, 1050, 800];
-                if resize_first {
-                    place(engine, xid, enlarged);
+                let target = if move_only {
+                    [initial[0] + 120, initial[1] + 90, initial[2], initial[3]]
+                } else {
+                    [0, 0, 1050, 800]
+                };
+                if configure_first {
+                    place(engine, xid, target);
                 }
                 engine
                     .change_property32(
@@ -2123,12 +2127,12 @@ mod linux_host {
                     )
                     .unwrap();
                 engine.sync().unwrap();
-                if !resize_first {
-                    place(engine, xid, enlarged);
+                if !configure_first {
+                    place(engine, xid, target);
                 }
                 host.pump_until(
                     || {
-                        device_bounds(window.as_ref()) == enlarged
+                        device_bounds(window.as_ref()) == target
                             && (window.is_maximized() || window.is_fullscreen())
                     },
                     "the window manager's state and geometry",
@@ -2136,10 +2140,10 @@ mod linux_host {
                 assert_eq!(
                     window.window_bounds(),
                     wrap(normal),
-                    "resize first {resize_first}"
+                    "move only {move_only}, configure first {configure_first}"
                 );
 
-                if resize_first && window.is_maximized() {
+                if configure_first && window.is_maximized() {
                     let window: Rc<dyn PlatformWindow> = Rc::from(window);
                     let weak = Rc::downgrade(&window);
                     let observed = Rc::new(RefCell::new(Vec::new()));
