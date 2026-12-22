@@ -9,4 +9,5 @@ bash "$here/run.sh" "$apps/without-fix" "$out/without-fix" --expect lost --label
 echo "memory starts $(date -u +%T)"
 
 node "$here/memory-cost.mjs" --without "$apps/without-fix" --with "$apps/with-fix" --out "$out/memory"; echo "memory exit $?"
+EXTRA_PACKAGES="sway xwayland grim" SCRIPT=graphics-run.mjs bash "$here/run.sh" "$apps/without-fix" "$out/graphics-trial" --minutes 2; echo "graphics trial exit $?"
 echo "finished $(date -u +%T)"

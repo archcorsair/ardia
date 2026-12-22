@@ -400,7 +400,7 @@ function mainProcess(pids) {
   });
 }
 
-function readings(pid) {
+export function readings(pid) {
   const read = (path) => {
     try {
       return readFileSync(path, "utf8").trim();
@@ -440,7 +440,7 @@ export async function launch(options, smoke) {
     smoke.seedSession(dataDir);
     const marker = randomUUID();
     const base = { ...process.env, HOME: home, ARDIA_BACKGROUND: "1", ARDIA_DATA_DIR: dataDir, ARDIA_LOG: "info,ardia_app=debug", [smoke.RUN_MARKER]: marker, ...options.env };
-    const { command, args, env } = smoke.displayLaunch({ xvfb: true, noSandbox: options.noSandbox }, layout.launcher, base);
+    const { command, args, env } = smoke.displayLaunch({ xvfb: !options.xDisplay, noSandbox: options.noSandbox }, layout.launcher, options.xDisplay ? { ...base, DISPLAY: options.xDisplay } : base);
     let words = [command, ...args];
     if (options.ownSession) {
       for (const [name, folder] of [["XDG_DATA_HOME", "share"], ["XDG_RUNTIME_DIR", "run"]]) mkdirSync((env[name] = join(work, folder)), { mode: 0o700 });
@@ -452,7 +452,7 @@ export async function launch(options, smoke) {
     proc.stderr.setEncoding("utf8");
     proc.stderr.on("data", (chunk) => {
       stderr += chunk;
-      for (const line of chunk.split("\n")) if (/slept|stays awake|trim|pressure|update|sav(e|ing)|sweep|sync/i.test(line)) note("app", { line: line.replace(/\x1b\[[0-9;]*m/g, "").trim().slice(0, 300) });
+      for (const line of chunk.split("\n")) if (/slept|stays awake|trim|pressure|update|sav(e|ing)|sweep|sync|gpu|watchdog|software|compositor|crash/i.test(line)) note("app", { line: line.replace(/\x1b\[[0-9;]*m/g, "").trim().slice(0, 300) });
     });
     family = smoke.watchProcessFamily(proc.pid, { marker });
     const check = () => {
@@ -472,7 +472,7 @@ export async function launch(options, smoke) {
     const call = (method, params = {}, ms = 60_000) => client.request(++id, method, params, ms);
     const hello = await wait(() => call("hello", { protocol: smoke.CONTROL_PROTOCOL }).catch(() => null), 60_000, "hello was never answered");
     await wait(async () => smoke.statusReady(await call("status").catch(() => null)), 60_000, "Ardia never opened a window");
-    const values = { memorySaver: true, memorySaverMode: "maximum", sleepUnusedTabsAfter: "4h", keepActiveSites: [], busyTabWarnings: false };
+    const values = { memorySaver: true, memorySaverMode: "maximum", sleepUnusedTabsAfter: "4h", keepActiveSites: [], busyTabWarnings: false, ...options.settings };
     await call("settings.set", { values });
     const set = await call("settings.get", { keys: Object.keys(values) }).catch((error) => ({ unread: error.message }));
     const display = await wait(() => smoke.xDisplayOf(smoke.markedEnvirons(marker), process.env), 30_000, "no X display found");
@@ -496,6 +496,10 @@ export async function launch(options, smoke) {
     return {
       version: hello.version,
       runtime: layout.runtime,
+      dataDir,
+      out,
+      call,
+      mainPid: () => mainProcess(family.pids()),
       pids: () => family.pids(),
       settings: set,
       note,

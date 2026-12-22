@@ -1,0 +1,32 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { describeStall, parse, percentiles, stalls, swayMessage, xwaylandWindows } from "./graphics-run.mjs";
+
+test("waits that overlap are one freeze, with what came before it", () => {
+  const events = [
+    { at: 100, event: "click", took: 20 }, { at: 3_000, event: "log", line: "t1 slept: unused" }, { at: 4_000, event: "asked", took: 30 },
+    { at: 6_000, event: "waiting", state: "D", wchan: "folio_wait" }, { at: 6_250, event: "waiting", state: "D", wchan: "folio_wait" }, { at: 7_000, event: "graphics", pid: 9 },
+    { at: 25_000, event: "click", took: 20_000 }, { at: 25_100, event: "asked", took: 19_900 }, { at: 60_000, event: "click", took: 1_200 },
+  ];
+  const [first, second, ...more] = stalls(events);
+  assert.equal(more.length, 0);
+  assert.deepEqual([first.from, first.to, first.ms, first.by], [5_000, 25_100, 20_100, ["asked", "click"]]);
+  assert.deepEqual(first.before.map(({ event }) => event), ["log"]);
+  assert.deepEqual(first.during.map(({ event }) => event), ["graphics"]);
+  assert.equal(second.ms, 1_200);
+  const text = describeStall(first, 0);
+  assert.match(text, /LONG WAIT {2}20\.1 s, 0\.1 min in, seen by asked and click\n.*D\/folio_wait x2\n.*-2\.0 s log: t1 slept: unused\n.*2\.0 s graphics 9/);
+  assert.deepEqual(stalls(events.filter(({ took }) => !(took > 999))), []);
+});
+
+test("the small parts", () => {
+  assert.equal(percentiles([5, 1, 9]), "half within 5 ms, 99% within 9 ms, longest 9 ms, 3 in all");
+  assert.equal(percentiles([]), "none");
+  const message = swayMessage(4, "ab");
+  assert.equal(message.toString("latin1", 0, 6), "i3-ipc");
+  assert.deepEqual([message.readUInt32LE(6), message.readUInt32LE(10), message.toString("latin1", 14)], [2, 4, "ab"]);
+  assert.deepEqual(xwaylandWindows({ nodes: [{ nodes: [{ shell: "xwayland", pid: 5, rect: { width: 9 }, window_properties: { class: "Ardia" } }, { shell: "xdg_shell", pid: 6 }], floating_nodes: [] }] }), [{ pid: 5, class: "Ardia", rect: { width: 9 } }]);
+  assert.equal(parse(["--app", "/a", "--out", "/b", "--minutes", "1"]).minutes, 1);
+  assert.throws(() => parse(["--out", "/b"]));
+});
