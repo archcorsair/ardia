@@ -442,7 +442,7 @@ Log("stop_fn_(now)", 'x', 1'000);
         flat = re.sub(r'\s+', ' ', emit[:emit.index(';')])
         self.assertIn('.Set("event", "activation")', flat)
         self.assertIn('.Set("key", observer->key())', flat)
-        self.assertIn('.Set("reason", pip ? "pictureInPicture" : "page")', flat)
+        self.assertIn('.Set("reason", pip ? "pictureInPicture" : AsksWithoutRaising(hosted.parent, active) ? "leave" : "page")', flat)
         self.assertNotIn('->Show(', present)
         self.assertNotIn('->Activate(', present)
         self.assertNotIn('hosted.shown', present)
@@ -769,6 +769,32 @@ int main() {
             '"//build/config/linux:glib"',
         ):
             self.assertIn(entry, build)
+
+    def test_a_page_question_gets_the_keyboard_only_from_its_own_window(self):
+        source = (REPO / 'engine/ardiacore-linux/src/ardia/linux/ac_linux_app_host.cc').read_text()
+        notify = source[source.index('void PageQuestionKeyboard::Notify('):]
+        self.assertIn('GivePageQuestionTheKeyboard(dialog->web_contents())', notify[:notify.index('\n}\n')])
+        give = source[source.index('void GivePageQuestionTheKeyboard('):]
+        give = give[:give.index('\n  }\n')]
+        self.assertLess(give.index('WindowHasTheKeyboard(hosted->second.parent)'), give.index('FocusX11PageWindow('))
+        self.assertIn('BackgroundInstance()', give)
+        self.assertIn('PageQuestionKeyboard page_question_keyboard_;', source)
+        asks = source[source.index('bool AsksWithoutRaising('):]
+        self.assertIn('AnotherProgramHasTheKeyboard() || WindowHasTheKeyboard(window)', asks[:asks.index('\n  }\n')])
+        presents = source[source.index('bool PresentsHostedPage('):]
+        self.assertIn('? "leave"', presents[:presents.index('\n  }\n')])
+
+    def test_a_page_takes_the_x11_keyboard_only_when_no_other_program_has_it(self):
+        source = (REPO / 'engine/ardiacore-linux/src/ardia/linux/ac_linux_app_host.cc').read_text()
+        callers = []
+        for match in re.finditer(r'\bFocusX11PageWindow\((?!\))', source):
+            start = source.rindex('\n  void ', 0, match.start())
+            before = source[start:match.start()]
+            callers.append(before.split('(')[0].split()[-1])
+            self.assertTrue(
+                '!AnotherProgramHasTheKeyboard()' in before or 'WindowHasTheKeyboard(' in before,
+                callers[-1])
+        self.assertEqual(['GivePageQuestionTheKeyboard', 'FocusTab'], callers)
 
     def test_closing_a_tab_runs_unload_handlers_without_prompt_and_wires_deadline_delete(self):
         host = (LINUX / 'ac_linux_app_host.cc').read_text()
