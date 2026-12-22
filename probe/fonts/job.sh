@@ -27,7 +27,7 @@ size=$(du -sm /usr/share/fonts | cut -f1); truncate -s "$((size * 13 / 10 + 200)
 loop=$(sudo losetup --find --show "$work/fonts.img"); sectors=$(sudo blockdev --getsz "$loop")
 quiet sudo dmsetup create slowfonts --table "0 $sectors delay $loop 0 0"
 quiet sudo mkfs.ext4 -q -N 60000 /dev/mapper/slowfonts
-sudo mkdir -p "$work/new"; sudo mount -o noatime /dev/mapper/slowfonts "$work/new"; sudo cp -a /usr/share/fonts/. "$work/new/"; sudo umount "$work/new"
+sudo mkdir -p "$work/new"; sudo mount -o noatime /dev/mapper/slowfonts "$work/new"; sudo rmdir "$work/new/lost+found"; sudo cp -a /usr/share/fonts/. "$work/new/"; sudo umount "$work/new"
 sudo mount -o noatime /dev/mapper/slowfonts /usr/share/fonts
 quiet sudo fc-cache -f
 sudo dmsetup suspend slowfonts; sudo dmsetup reload slowfonts --table "0 $sectors delay $loop 0 $delay"; sudo dmsetup resume slowfonts
@@ -39,7 +39,7 @@ view = mmap.mmap(file, 0, prot=mmap.PROT_READ); start = time.monotonic(); view[0
 print(f"one page fault on the slow font disk takes {took:.1f} ms"); sys.exit(0 if took > 2 else 3)
 PY
 sleep 30 & sleeper=$!
-timeout -s INT 6 sudo env BPFTRACE_STRLEN=160 BPFTRACE_MAX_STRLEN=160 bpftrace -q -B line "$here/trace.bt" "$sleeper" 1 > "$work/trace.log" 2>&1 || true
+timeout -k 10 -s INT 15 sudo env BPFTRACE_STRLEN=160 BPFTRACE_MAX_STRLEN=160 bpftrace -q -B line "$here/trace.bt" "$sleeper" 1 > "$work/trace.log" 2>&1 || true
 kill "$sleeper"; grep -q READY "$work/trace.log" || { cat "$work/trace.log"; echo "NO RESULT  the kernel trace doesn't start"; exit 3; }
 echo "set up $(date -u +%T)"
 status=0
