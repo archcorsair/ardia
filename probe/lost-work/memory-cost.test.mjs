@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { MIX, pagesFor, parseSizes, pressure, roundPressure, side, summary, totals } from "./memory-cost.mjs";
+import { EVERYDAY, HEAVY, pagesFor, parseSizes, pressure, roundPressure, side, summary, totals } from "./memory-cost.mjs";
 import { processesIn } from "./memory-saver.mjs";
 import { startPages } from "./pages.mjs";
 import { FakeApp } from "./memory-saver.test.mjs";
@@ -28,7 +28,7 @@ test("Ardia's processes are found by their folder, whatever they call themselves
 test("impossible numbers give no result", () => {
   const one = (type, pss, extension = false) => ({ type, pss, swap: 0, extension });
   const good = [one("browser", 204800), one("gpu-process", 51200), one("renderer", 40960), one("renderer", 10240, true)];
-  assert.deepEqual(totals(good), { total: 300, renderers: 40, rendererCount: 1, processes: 4, list: "browser x1: 200 MiB; gpu-process x1: 50 MiB; page x1: 40 MiB; extension x1: 10 MiB" });
+  assert.deepEqual(totals(good), { total: 300, main: 200, renderers: 40, rendererCount: 1, processes: 4, list: "browser x1: 200 MiB; gpu-process x1: 50 MiB; page x1: 40 MiB; extension x1: 10 MiB" });
   assert.throws(() => totals([one("crash handler", 3072)]), /can't be Ardia's: 0 browser processes, 0 graphics processes, no page process, only 3 MiB in all \(crash handler x1: 3 MiB\)/);
   assert.throws(() => totals(good.filter(({ type }) => type !== "gpu-process")), /0 graphics processes/);
   assert.throws(() => totals(good.filter(({ type, extension }) => type !== "renderer" || extension)), /no page process/);
@@ -38,12 +38,15 @@ test("impossible numbers give no result", () => {
   assert.deepEqual([...parseSizes("== 12\nPss:   100 kB\nPss_Anon: 5 kB\nSwapPss:  7 kB\n== 13\n")], [[12, { pss: 100, swap: 7 }]]);
 });
 
-test("the mix is the one that was asked for", () => {
-  const pages = pagesFor(4);
-  assert.equal(pages.length, 20);
-  const count = (kind) => MIX.filter((one) => one === kind).length;
-  assert.deepEqual(["socket", "closedSocket", "untouched", "form"].map(count), [6, 3, 3, 1]);
-  assert.equal(new Set(pages.map(({ name }) => name)).size, 20);
+test("60 tabs are the 20 tab mix three times over, and the newest come on top", () => {
+  const count = (list, kind) => list.filter((one) => one.kind === kind).length;
+  const small = pagesFor(4);
+  const large = pagesFor(4, HEAVY, 60);
+  assert.deepEqual([small.length, large.length, pagesFor(4, EVERYDAY).length], [24, 64, 24]);
+  for (const kind of ["socket", "closedSocket", "untouched", "form"]) assert.equal(count(large, kind), 3 * count(small, kind));
+  assert.deepEqual(["socket", "closedSocket", "untouched", "form"].map((kind) => count(small, kind)), [6, 3, 3, 1]);
+  assert.equal(count(pagesFor(4, EVERYDAY), "socket"), 2);
+  assert.equal(new Set(large.map(({ name }) => name)).size, 64);
 });
 
 const drive = async (sleeps, extra = {}) => {
@@ -64,17 +67,24 @@ test("both builds are compared after the sleeps have stopped", async () => {
   assert.equal(without.settled && fixed.settled, true);
   assert.equal(without.awake.length, 4);
   assert.equal(fixed.awake.length, 11);
-  assert.equal(without.before.total, 600);
+  assert.equal(without.before.total, 680);
   const text = summary([{ without, with: fixed }, { without, with: fixed }, { without, with: fixed }], 4).join("\n");
-  assert.match(text, /WITHOUT {2}tabs awake 4, 4, 4 of 20; .*after the sleeps 280 MiB \(280, 280, 280\)/);
-  assert.match(text, /COST .*140 MiB \(140, 140, 140\); extra tabs awake per round: 7, 7, 7/);
-  assert.match(text, /PER TAB {2}20 MiB/);
-  assert.match(text, /EXTRA +of the extra tabs in round 1: 6 with an open connection, 1 that came from a form/);
+  assert.match(text, /AGAINST {2}without\n {2}PER EXTRA TAB {2}20 MiB \(20, 20, 20\) as measured; 20 MiB/);
+  assert.match(text, /TOTAL +140 MiB \(140, 140, 140\) more/);
+  assert.match(text, /EXTRA TABS +7, 7, 7/);
+  assert.match(text, /KINDS +of the extra tabs in round 1: 6 with an open connection, 1 that came from a form/);
+  assert.match(text, /\| 1 \| without \| 20 \| 20 \| 100 \| 100 \| 480 \| 80 \| 680 \| 280 \|\n\| 1 \| with \| 20 \| 13 \| 100 \| 100 \| 480 \| 220 \| 680 \| 420 \|/);
+  assert.match(text, /MAIN PROCESS +0 MiB/);
+  const bigger = { ...fixed, before: { ...fixed.before, total: fixed.before.total + 50 }, after: { ...fixed.after, total: fixed.after.total + 50 } };
+  const three = summary([{ without, base: without, with: bigger }], 4, { without: "nightly.6", with: "with the fix" }).join("\n");
+  assert.match(three, /AGAINST {2}nightly\.6\n {2}PER EXTRA TAB {2}27 MiB \(27\) as measured; 20 MiB \(20\) once/);
+  assert.match(three, /AGAINST {2}base\n/);
+  assert.match(three, /BUILDS +with all 24 tabs awake the build with the fix already used 50 MiB/);
 });
 
 test("the same tabs awake in both gives no cost per tab, and sleeps that never stop aren't settled", async () => {
   const same = await drive(() => true);
-  assert.match(summary([{ without: same, with: same }], 4).join("\n"), /PER TAB {2}no number/);
+  assert.match(summary([{ without: same, with: same }], 4).join("\n"), /PER EXTRA TAB {2}no number/);
   assert.equal((await drive(() => true, { limitMs: 50 })).settled, false);
 });
 
