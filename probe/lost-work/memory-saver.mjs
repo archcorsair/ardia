@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir, totalmem } from "node:os";
@@ -61,6 +61,34 @@ function stateOf({ pid, type, command }) {
   return { pid, type, state: /State:\s*(.*)/.exec(status)?.[1], rss: /VmRSS:\s*(.*)/.exec(status)?.[1], threads: /Threads:\s*(.*)/.exec(status)?.[1], wchan: read("wchan"), schedstat: read("schedstat"), command: command?.slice(0, 160) };
 }
 
+export const isSilence = (error) => error?.code === "timeout" || /didn't answer in time/.test(error?.message ?? "");
+
+export const canAskAgain = (method, params) => ["settings.set", "settings.get", "tabs.list", "status", "hello"].includes(method) || (method === "apply" && params.ops.every(({ op }) => op === "tab.activate"));
+
+export async function patiently({ what, ask, answers, save, again, tell = () => {}, ms = 120_000, pollMs = 1_000 }) {
+  try {
+    return await ask();
+  } catch (error) {
+    if (!isSilence(error)) throw error;
+    const from = Date.now();
+    const seconds = () => ((Date.now() - from) / 1_000).toFixed(1);
+    await save("no-answer");
+    while (Date.now() - from < ms) {
+      if (await answers()) {
+        tell(`NO ANSWER IN TIME  to ${what}, but Ardia answered again ${seconds()} s later, so it was slow, not stuck`);
+        if (again) return ask();
+        throw new NoResult(`${what} got no answer in time; Ardia answered again ${seconds()} s later, but asking twice could do it twice`);
+      }
+      await pause(pollMs);
+    }
+    await save("still-no-answer");
+    throw new NoResult(`STUCK  Ardia didn't answer ${what}, nor anything else for ${seconds()} s after it`);
+  }
+}
+
+const textOf = (command, args, ms) => new Promise((done) => execFile(command, args, { encoding: "utf8", timeout: ms, maxBuffer: 1 << 26 }, (error, stdout, stderr) => done(`${stdout}\n${stderr}\n${error ? `ENDED WITH  ${error.message.slice(0, 300)}` : ""}`)));
+const stackOf = (pid, all) => textOf("gdb", ["-q", "-batch", "-nx", "-p", String(pid), "-ex", all ? "thread apply all bt 60" : "bt 60", "-ex", "info sharedlibrary"], 90_000);
+
 async function evidence(app, { name, url, tab, asked, waitedMs }) {
   const file = (path) => {
     try {
@@ -107,6 +135,7 @@ export async function loadPage(app, { name, url, open, loaded, asked = () => nul
   let report = await wait(firstMs, noteMs);
   if (report) return { tab, report, took: Date.now() - from, tries: 1, notes };
   notes.push(await evidence(app, { name, url, tab, asked, waitedMs: Date.now() - from }));
+  await app.saveStuck?.(`not-loaded-${name}`);
   const again = Date.now();
   await app.reload(tab).catch(() => {});
   report = await wait(againMs);
@@ -510,6 +539,24 @@ export async function launch(options, smoke) {
   let family = null;
   let watcher = null;
   let id = 0;
+  let runtime = null;
+  let saved = 0;
+  const saveStuck = async (why) => {
+    const base = join(out, "stuck", `${(saved += 1)}-${why.replace(/[^\w-]+/g, "-").slice(0, 60)}`);
+    const processes = runtime ? processesIn(runtime) : [];
+    const main = processes.find(({ type }) => type === "browser");
+    const pages = processes.filter(({ type }) => type === "renderer").slice(0, 4);
+    note("stuck-saved", { why, main: main?.pid });
+    writeFileSync(`${base}-processes.json`, JSON.stringify(processes.map(stateOf), null, 1));
+    writeFileSync(`${base}-log.txt`, stderr);
+    const [list, ...stacks] = await Promise.all([
+      textOf("ps", ["-eLo", "pid,tid,ppid,stat,pcpu,rss,wchan:32,comm"], 20_000),
+      ...(main ? [stackOf(main.pid, true)] : []),
+      ...pages.map(({ pid }) => stackOf(pid, false)),
+    ]);
+    writeFileSync(`${base}-all-processes.txt`, list);
+    writeFileSync(`${base}-stacks.txt`, stacks.join("\n\n==========\n\n") || "no main process found");
+  };
   const stop = async () => {
     clearInterval(watcher);
     client?.close();
@@ -521,6 +568,7 @@ export async function launch(options, smoke) {
   try {
     const layout = options.pkg ? smoke.unpackPackage(options.pkg, mkdtempSync(join(work, "app-"))) : smoke.resolveAppLayout(options.app);
     smoke.checkLayout(layout, {});
+    runtime = layout.runtime;
     if (!options.profile || !existsSync(join(dataDir, "session.json"))) smoke.seedSession(dataDir);
     const marker = randomUUID();
     const base = { ...process.env, HOME: home, ARDIA_BACKGROUND: "1", ARDIA_DATA_DIR: dataDir, ARDIA_LOG: "info,ardia_app=debug", [smoke.RUN_MARKER]: marker, ...options.env };
@@ -549,14 +597,22 @@ export async function launch(options, smoke) {
         check();
         const found = await test();
         if (found) return found;
-        if (Date.now() > limit) throw new NoResult(what);
+        if (Date.now() > limit) {
+          await saveStuck("launch");
+          throw new NoResult(what);
+        }
         await pause(250);
       }
     };
     client = await wait(() => smoke.tryConnectUnix(join(dataDir, smoke.SOCKET_NAME)).catch(() => null), 120_000, "Ardia never opened its control socket");
-    const call = (method, params = {}, ms = 60_000) => client.request(++id, method, params, ms);
-    const hello = await wait(() => call("hello", { protocol: smoke.CONTROL_PROTOCOL }).catch(() => null), 60_000, "hello was never answered");
-    await wait(async () => smoke.statusReady(await call("status").catch(() => null)), 60_000, "Ardia never opened a window");
+    const raw = (method, params = {}, ms = 60_000) => client.request(++id, method, params, ms);
+    const call = (method, params = {}, ms = 60_000) =>
+      patiently({
+        what: method, ask: () => raw(method, params, ms), again: canAskAgain(method, params), save: (when) => saveStuck(`${when}-${method}`),
+        answers: async () => (check(), raw("status", {}, 5_000).then(() => true, () => false)), tell: (line) => (note("slow-answer", { line }), console.log(line)),
+      });
+    const hello = await wait(() => raw("hello", { protocol: smoke.CONTROL_PROTOCOL }).catch(() => null), 60_000, "hello was never answered");
+    await wait(async () => smoke.statusReady(await raw("status").catch(() => null)), 60_000, "Ardia never opened a window");
     const values = { memorySaver: true, memorySaverMode: "maximum", sleepUnusedTabsAfter: "4h", keepActiveSites: [], busyTabWarnings: false, ...options.settings };
     await call("settings.set", { values });
     const set = await call("settings.get", { keys: Object.keys(values) }).catch((error) => ({ unread: error.message }));
@@ -589,6 +645,7 @@ export async function launch(options, smoke) {
       pids: () => family.pids(),
       settings: set,
       note,
+      saveStuck,
       stop,
       check,
       log: () => stderr,
@@ -597,7 +654,7 @@ export async function launch(options, smoke) {
       key: (name) => smoke.keysX11(display, name),
       ended: () => exit,
       quit: async ({ stay = false, seconds = 120 } = {}) => {
-        await call("quit").catch(() => {});
+        await raw("quit").catch(() => {});
         const running = () => processesIn(layout.runtime).length > 0;
         const limit = Date.now() + (stay ? 30 : seconds) * 1_000;
         let asked = 0;
@@ -619,6 +676,7 @@ export async function launch(options, smoke) {
           writeFileSync(join(out, "after-cancel.png"), smoke.encodePng(frame));
           return { asked, ended: !running(), stillAsking: leaveQuestion(frame) };
         }
+        if (running()) await saveStuck("still-running-after-quit");
         return { asked, ended: !running() };
       },
       kill: async () => {
@@ -650,8 +708,8 @@ export async function launch(options, smoke) {
           seen.push(readings(pid));
           await pause(100);
         }
-        const trace = spawnSync("gdb", ["-q", "-batch", "-nx", "-p", String(pid), "-ex", "bt 60", "-ex", "info sharedlibrary"], { encoding: "utf8", timeout: 60_000, maxBuffer: 1 << 26 });
-        writeFileSync(join(out, "stuck", `click-${beat}.txt`), `${seen.map((entry) => JSON.stringify(entry)).join("\n")}\n\n${trace.stdout ?? ""}\n${trace.error?.message ?? ""}`);
+        const trace = await stackOf(pid, false);
+        writeFileSync(join(out, "stuck", `click-${beat}.txt`), `${seen.map((entry) => JSON.stringify(entry)).join("\n")}\n\n${trace}`);
         note("stuck", { beat, first: seen[0] });
       },
     };

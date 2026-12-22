@@ -29,7 +29,7 @@ export async function launch({ profile, out }) {
     capture: () => { const w = 400, h = 390, pixels = Buffer.alloc(w * h * 3); for (let y = 0; y < h; y += 1) for (let x = 0; x < w; x += 1) pixels.set(startColour(index() * 3 + Math.floor(y / 130)), (y * w + x) * 3); return { width: w, height: h, pixels }; },
     click: ({ y }) => { active.used = true; focus = ["area", "block", "draft"][Math.floor(y / 130)]; },
     key: (k) => { const e = active.els[focus]; if (focus === "block") e.textContent += k; else e.value += k; for (const f of e.on) f(); },
-    check() {}, ended: () => ({ code: 0 }), log: () => log, shot: async () => {}, stop: async () => {}, quit: async () => (save(), { asked: 6, ended: true }), kill: async () => (save(), true), reload: async () => {},
+    check() {}, ended: () => ({ code: 0 }), log: () => log, shot: async () => {}, stop: async () => {}, quit: async () => (save(), { asked: 6, ended: true }), kill: async () => (save(), true), reload: async () => {}, saveStuck: async () => {},
     tabs: async () => {
       const awake = rows.filter((row) => row.page === "loaded").sort((a, b) => seen(b) - seen(a));
       for (const row of awake.slice(trouble === "few" ? 2 : 4)) if (Date.now() - seen(row) > 600 && nameOf(row) !== trouble) { row.form = bad ? "" : row.els.area.value; row.page = "asleep"; log += `${row.id} slept: more tabs were awake than Memory Saver keeps\n`; }

@@ -153,6 +153,7 @@ export async function session({ label, app: folder, how, options, smoke, drive, 
       failed.set(name, error instanceof NoResult ? error.message : error.stack);
       say(`   FAILED  ${label}, ${how}, ${name}: ${failed.get(name)}`);
       await app.shot(`failed-${name}`).catch(() => {});
+      await app.saveStuck(`failed-${name}`);
     }
   };
   const prepare = async () => {
@@ -300,6 +301,7 @@ export async function session({ label, app: folder, how, options, smoke, drive, 
     return { label, how, lost, open, lines };
   } catch (error) {
     if (app) await app.shot("failure").catch(() => {});
+    if (app && !app.ended()) await app.saveStuck("failure");
     say(`NO RESULT  ${label}, ${how}: ${error instanceof NoResult ? error.message : error.stack}`);
     return { label, how, lost: null, lines };
   } finally {

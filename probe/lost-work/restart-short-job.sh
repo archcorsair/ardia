@@ -5,7 +5,9 @@ echo "machine $(nproc) cores, $(free -g | awk '/^Mem/ {print $2}') GiB, started 
 quiet() { "$@" > "$out/setup.log" 2>&1 || { tail -30 "$out/setup.log"; echo "NO RESULT  $*"; exit 3; }; }
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
 quiet sudo apt-get update -qq
-quiet sudo -E apt-get install -y -qq --no-install-recommends xvfb xauth dbus gnome-keyring libsecret-1-0 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri libegl1 fonts-dejavu-core libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libxtst6 libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1 libxcb-xinput0 libxinerama1 libxcursor1 libgbm1 libasound2t64 libgtk-3-0t64
+quiet sudo -E apt-get install -y -qq --no-install-recommends gdb xvfb xauth dbus gnome-keyring libsecret-1-0 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri libegl1 fonts-dejavu-core libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libxtst6 libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1 libxcb-xinput0 libxinerama1 libxcursor1 libgbm1 libasound2t64 libgtk-3-0t64
+quiet sudo sysctl -w kernel.yama.ptrace_scope=0
+sleep 60 & sleeper=$!; gdb -q -batch -nx -p "$sleeper" -ex "bt 5" > "$out/gdb-check.txt" 2>&1; grep -q "^#0" "$out/gdb-check.txt" && echo "gdb can read a stack" || { echo "NOTE  gdb can't read a stack here:"; tail -5 "$out/gdb-check.txt"; }; kill "$sleeper"
 bins=$AGENT_DOWNLOADS/$BEFORE_RUN/linux-ci-bins-x64
 bash "$here/make-app.sh" "$BEFORE" published "$bins" "$apps/before" || exit 3
 OTHER_ENGINE=$ENGINE_KEY bash "$here/make-app.sh" "$BEFORE" "$AGENT_DOWNLOADS/$ENGINE_RUN/engine-dev-linux-x64" "$bins" "$apps/new-engine" || exit 3

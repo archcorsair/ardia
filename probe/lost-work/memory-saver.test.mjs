@@ -3,7 +3,7 @@ import { after, describe, test } from "node:test";
 import vm from "node:vm";
 
 import { doneColour, startColour } from "./pages.mjs";
-import { SUBJECTS, colourArea, expected, keptOnMaximum, parseArgs, pause, run, sleepReasons, verdictOf } from "./memory-saver.mjs";
+import { SUBJECTS, canAskAgain, colourArea, expected, keptOnMaximum, parseArgs, patiently, pause, run, sleepReasons, verdictOf } from "./memory-saver.mjs";
 
 const PROTECTED = new Set(["edit", "receipt", "socket", "lock", "download"]);
 
@@ -247,6 +247,33 @@ test("the small rules", () => {
   assert.throws(() => parseArgs(["--out", "x"]), /--app or --package/);
   assert.equal(parseArgs(["--app", "a", "--out", "b", "--env", "A=b=c"]).env.A, "b=c");
 });
+});
+
+test("a silent Ardia is waited for and saved before anyone gives up", async () => {
+  const silent = Object.assign(new Error("Ardia didn't answer in time; the request may still run."), { code: "failed" });
+  const trial = async ({ silentFor, again, error = silent }) => {
+    const saves = [];
+    let asked = 0;
+    let looks = 0;
+    const result = await patiently({ what: "settings.set", again, ms: 60, pollMs: 5, save: async (when) => void saves.push(when), answers: async () => (looks += 1) > silentFor, ask: async () => {
+      asked += 1;
+      if (asked === 1) throw error;
+      return "done";
+    } }).catch((caught) => caught);
+    return { result, saves, asked };
+  };
+  assert.deepEqual(await trial({ silentFor: 2, again: true }), { result: "done", saves: ["no-answer"], asked: 2 });
+  const once = await trial({ silentFor: 2, again: false });
+  assert.match(once.result.message, /answered again/);
+  assert.equal(once.asked, 1);
+  const stuck = await trial({ silentFor: Infinity, again: true });
+  assert.match(stuck.result.message, /^STUCK/);
+  assert.deepEqual(stuck.saves, ["no-answer", "still-no-answer"]);
+  const other = await trial({ silentFor: 0, again: true, error: new Error("no such tab") });
+  assert.deepEqual([other.result.message, other.saves], ["no such tab", []]);
+  assert.equal(canAskAgain("new_tab", {}), false);
+  assert.equal(canAskAgain("apply", { ops: [{ op: "tab.sleep" }] }), false);
+  assert.equal(canAskAgain("apply", { ops: [{ op: "tab.activate" }] }), true);
 });
 
 after(() => pause(50));
