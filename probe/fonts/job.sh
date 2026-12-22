@@ -19,6 +19,7 @@ compared=("nightly.5=$apps/nightly" "1677fc5d08=$apps/main=index")
 if [ -n "${FIX:-}" ]; then
   bash "$here/../lost-work/make-app.sh" "$FIX" published build "$apps/fix" > "$work/fix.log" 2>&1 || { tail -80 "$work/fix.log"; echo "NO RESULT  the app with the fix couldn't be built"; exit 3; }
   tail -3 "$work/fix.log"; compared+=("with-fix=$apps/fix=index")
+  if [ -n "${FIX_TEST:-}" ]; then bash "$here/whole-set.sh" "$FIX" "${FIX_TEST%%:*}" "${FIX_TEST#*:}" || echo "whole font set exit $?"; fi
 fi
 tar -I zstd -xf "$AGENT_DOWNLOADS/$BASE_RUN/linux-ci-bins-x64/linux-bins.tar.zst" -C "$work/symbols" libardia_app_host.so.debug
 find "$work/symbols" -name '*.debug' | while read -r file; do
