@@ -38,13 +38,20 @@ file = os.open(sys.argv[1], os.O_RDONLY); os.posix_fadvise(file, 0, 0, os.POSIX_
 view = mmap.mmap(file, 0, prot=mmap.PROT_READ); start = time.monotonic(); view[0]; took = (time.monotonic() - start) * 1000
 print(f"one page fault on the slow font disk takes {took:.1f} ms"); sys.exit(0 if took > 2 else 3)
 PY
-sleep 30 & sleeper=$!
-timeout -k 10 -s INT 15 sudo env BPFTRACE_STRLEN=160 BPFTRACE_MAX_STRLEN=160 bpftrace -q -B line "$here/trace.bt" "$sleeper" 1 > "$work/trace.log" 2>&1 || true
-kill "$sleeper"; grep -q READY "$work/trace.log" || { cat "$work/trace.log"; echo "NO RESULT  the kernel trace doesn't start"; exit 3; }
+starts() {
+  sleep 60 & local sleeper=$! log=$work/trace.log
+  timeout -k 10 -s INT 15 sudo env BPFTRACE_MAX_STRLEN=160 bpftrace -q -B line "$1" "$sleeper" 1 > "$log" 2>&1 || true
+  kill "$sleeper"; grep -q READY "$log" || { echo "NOTE  $(basename "$1") doesn't start here:"; grep -A1 ERROR "$log" | cut -c1-220 | awk 'NR <= 12'; return 1; }
+}
+bpftrace --version
+export TRACE=$here/trace.bt
+starts "$TRACE" || { TRACE=$here/trace-numbers.bt; starts "$TRACE" || { echo "NO RESULT  the kernel trace doesn't start"; exit 3; }; }
+starts "$here/../lost-work/memory-trace.bt" && echo "the #13338 trace starts too" || true
 echo "set up $(date -u +%T)"
 status=0
 XDG_DATA_HOME="$work/share" XDG_RUNTIME_DIR="$(mkdir -m 700 "$work/run"; mkdir "$work/share"; echo "$work/run")" \
   scripts/linux/keyring-session node "$here/font-wait.mjs" "$out" "$repo" "${ROUNDS:-3}" "$delay" "nightly.5=$apps/nightly" "1677fc5d08=$apps/main=index" || status=$?
 echo "fonts exit $status, finished $(date -u +%T)"
-for file in "$out"/stack-*-stack.txt; do [ -f "$file" ] && { echo "== $file"; grep -E '^#' "$file" | cut -c1-230 | awk 'NR <= 60'; }; done
+for file in "$out"/stack-*-stack.txt; do [ -f "$file" ] && { echo "== $file"; grep -E '^(#|==)' "$file" | cut -c1-230 | awk 'NR <= 90'; }; done
+for file in "$out"/[123]-*.trace "$out"/normal-*.trace; do [ -f "$file" ] && node "$here/split.mjs" "$file"; done | tee "$out/per-file.txt" || true
 gzip -f "$out"/*.trace 2>/dev/null || true

@@ -1,0 +1,23 @@
+BEGIN { printf("READY\n"); }
+tracepoint:sched:sched_process_exec /pid == $1/ { @turn = nsecs; printf("X %llu\n", nsecs); }
+kprobe:filemap_fault /tid == $1/ {
+  $area = (struct vm_area_struct *)((struct vm_fault *)arg0)->vma; $file = (struct file *)$area->vm_file;
+  $inode = (struct inode *)$file->f_inode; $disk = (struct super_block *)$inode->i_sb;
+  @fault_dev = (uint64)$disk->s_dev; @fault_ino = (uint64)$inode->i_ino; @fault_at = nsecs;
+}
+kretprobe:filemap_fault /tid == $1 && @fault_at/ { printf("F %llu %llu %llu %llu\n", nsecs, nsecs - @fault_at, @fault_dev, @fault_ino); @fault_at = 0; }
+kprobe:vfs_read /tid == $1/ {
+  $file = (struct file *)arg0;
+  $inode = (struct inode *)$file->f_inode; $disk = (struct super_block *)$inode->i_sb;
+  @read_dev = (uint64)$disk->s_dev; @read_ino = (uint64)$inode->i_ino; @read_at = nsecs;
+}
+kretprobe:vfs_read /tid == $1 && @read_at/ { if (@read_dev == $2) { printf("R %llu %llu %llu %llu\n", nsecs, nsecs - @read_at, @read_dev, @read_ino); } @read_at = 0; }
+tracepoint:syscalls:sys_enter_openat /tid == $1/ { @open_at = nsecs; @open_name = str(args->filename); }
+tracepoint:syscalls:sys_exit_openat /tid == $1 && @open_at/ { if (strncmp(@open_name, "/usr/share/fonts", 16) == 0) { printf("O %llu %llu %s\n", nsecs, nsecs - @open_at, @open_name); } @open_at = 0; }
+tracepoint:sched:sched_switch /args->prev_pid == $1/ { @off_at = nsecs; @off_state = args->prev_state; }
+tracepoint:sched:sched_switch /args->next_pid == $1 && @off_at/ { if ((@off_state & 2) != 0) { printf("D %llu %llu\n", nsecs, nsecs - @off_at); } @off_at = 0; }
+tracepoint:syscalls:sys_enter_poll, tracepoint:syscalls:sys_enter_ppoll, tracepoint:syscalls:sys_enter_epoll_wait, tracepoint:syscalls:sys_enter_epoll_pwait, tracepoint:syscalls:sys_enter_epoll_pwait2 /tid == $1/ {
+  if (@turn != 0) { $took = nsecs - @turn; if ($took > 5000000) { printf("T %llu %llu\n", nsecs, $took); } } @turn = 0;
+}
+tracepoint:syscalls:sys_exit_poll, tracepoint:syscalls:sys_exit_ppoll, tracepoint:syscalls:sys_exit_epoll_wait, tracepoint:syscalls:sys_exit_epoll_pwait, tracepoint:syscalls:sys_exit_epoll_pwait2 /tid == $1/ { @turn = nsecs; }
+END { clear(@turn); clear(@fault_dev); clear(@fault_ino); clear(@fault_at); clear(@read_dev); clear(@read_ino); clear(@read_at); clear(@open_at); clear(@open_name); clear(@off_at); clear(@off_state); }

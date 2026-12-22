@@ -15,7 +15,7 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 export function parseTrace(text) {
   const events = [];
   for (const line of text.split("\n")) {
-    const found = /^([FRODT]) (\d+) (\d+)(?: (\S+))?(?: (\S+))?$/.exec(line);
+    const found = /^([FRODT]) (\d+) (\d+)(?: (\S+))?(?: (\S+))?(?: .*)?$/.exec(line);
     if (!found) continue;
     const [, kind, at, took, a, b] = found;
     events.push({ kind, at: Number(at), took: Number(took), from: Number(at) - Number(took), ...(kind === "O" ? { path: a } : a ? { dev: Number(a), ino: Number(b) } : {}) });
@@ -84,7 +84,7 @@ async function start({ smoke, layout, dataDir, home, display, dev, out }) {
     if (tries > 200) throw new Error("the app's process never paused for the trace");
     await pause(20);
   }
-  const trace = spawn("sudo", ["-n", "env", "BPFTRACE_STRLEN=160", "BPFTRACE_MAX_STRLEN=160", "bpftrace", "-q", "-B", "line", join(fileURLToPath(import.meta.url), "../trace.bt"), String(proc.pid), String(dev)], { stdio: ["ignore", "pipe", "pipe"] });
+  const trace = spawn("sudo", ["-n", "env", "BPFTRACE_MAX_STRLEN=160", "bpftrace", "-q", "-B", "line", process.env.TRACE, String(proc.pid), String(dev)], { stdio: ["ignore", "pipe", "pipe"] });
   let traced = "";
   let traceSaid = "";
   let traceEnded = false;
@@ -149,9 +149,11 @@ async function during(app, act, { stack } = {}) {
   while (Date.now() < limit) {
     const asked = now();
     const asking = app.call("tabs.list");
-    if (stack && !shot) {
-      const late = await Promise.race([asking.then(() => false), pause(400).then(() => true)]);
-      if (late) shot = spawnSync("sudo", ["-n", "gdb", "-q", "-batch", "-nx", "-p", String(app.pid), "-ex", "bt 70"], { encoding: "utf8", timeout: 90_000, maxBuffer: 1 << 26 }).stdout;
+    for (let taken = 0; stack && taken < 8; taken += 1) {
+      const late = await Promise.race([asking.then(() => false), pause(taken ? 1_500 : 400).then(() => true)]);
+      if (!late) break;
+      shot = `${shot ?? ""}\n== stack ${taken + 1}, ${((now() - from) / MS / 1000).toFixed(1)} s in\n`;
+      shot += spawnSync("sudo", ["-n", "gdb", "-q", "-batch", "-nx", "-p", String(app.pid), "-ex", "bt 70"], { encoding: "utf8", timeout: 90_000, maxBuffer: 1 << 26 }).stdout;
     }
     await asking;
     const took = now() - asked;
@@ -208,7 +210,7 @@ async function session({ smoke, app, round, dev, slow, stack, options, print }) 
       cool();
       const seen = await during(running, act, extra);
       await pause(300);
-      tell({ round, label: app.label, step: title, m: measure(running.events(), { ...seen, dev }), answer: seen.answer, note: seen.shot ? "a debugger stopped it once here, so don't use these times" : "" });
+      tell({ round, label: app.label, step: title, m: measure(running.events(), { ...seen, dev }), answer: seen.answer, note: seen.shot ? "a debugger stopped it several times here, so don't use these times" : "" });
       if (seen.shot) writeFileSync(join(options.out, `${name}-stack.txt`), seen.shot);
       return seen;
     };
