@@ -104,6 +104,24 @@ struct InProgressConfigure {
     tiling: Tiling,
 }
 
+impl InProgressConfigure {
+    fn resolve_size(&mut self, unmaximized: bool, inset: Pixels, normal: &mut Bounds<Pixels>) {
+        if self.fullscreen || self.maximized {
+            return;
+        }
+        self.size = if unmaximized && !self.tiling.is_tiled() {
+            Some(normal.size)
+        } else {
+            compute_outer_size(inset, self.size, self.tiling)
+        };
+        if let Some(size) = self.size
+            && !self.tiling.is_tiled()
+        {
+            *normal = Bounds::new(Point::default(), size);
+        }
+    }
+}
+
 pub struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
     parent: Option<WaylandWindowStatePtr>,
@@ -745,6 +763,45 @@ impl PresentationState {
         match self {
             Self::Unpresented | Self::RetryBeforeFirstPresent => Self::RetryBeforeFirstPresent,
             Self::Presented | Self::RetryAfterPresent => Self::RetryAfterPresent,
+        }
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn tiling_keeps_the_normal_size_even_when_leaving_maximized() {
+        let original = gpui::size(px(1064.), px(684.));
+        let requested = gpui::size(px(840.), px(1050.));
+        for edges in 0..16 {
+            let tiling = Tiling {
+                top: edges & 1 != 0,
+                bottom: edges & 2 != 0,
+                left: edges & 4 != 0,
+                right: edges & 8 != 0,
+            };
+            for unmaximized in [false, true] {
+                let mut normal = Bounds::new(Point::default(), original);
+                let mut configure = InProgressConfigure {
+                    size: Some(requested),
+                    fullscreen: false,
+                    maximized: false,
+                    resizing: false,
+                    visibility: WindowVisibility::Visible,
+                    tiling,
+                };
+                configure.resolve_size(unmaximized, px(0.), &mut normal);
+                if edges != 0 {
+                    assert_eq!(configure.size, Some(requested));
+                    assert_eq!(normal.size, original);
+                } else {
+                    let expected = if unmaximized { original } else { requested };
+                    assert_eq!(configure.size, Some(expected));
+                    assert_eq!(normal.size, expected);
+                }
+            }
         }
     }
 }
@@ -1635,19 +1692,11 @@ impl WaylandWindowStatePtr {
                         if configure.resizing {
                             state.resize_throttle = true;
                         }
-                        if !configure.fullscreen && !configure.maximized {
-                            configure.size = if got_unmaximized {
-                                Some(state.window_bounds.size)
-                            } else {
-                                compute_outer_size(state.inset(), configure.size, state.tiling)
-                            };
-                            if let Some(size) = configure.size {
-                                state.window_bounds = Bounds {
-                                    origin: Point::default(),
-                                    size,
-                                };
-                            }
-                        }
+                        configure.resolve_size(
+                            got_unmaximized,
+                            state.inset(),
+                            &mut state.window_bounds,
+                        );
                     }
                     let resized = configure.size.is_some_and(|size| size != state.bounds.size);
                     drop(state);
@@ -2283,9 +2332,10 @@ impl PlatformWindow for WaylandWindow {
             WindowBounds::Fullscreen(state.window_bounds)
         } else if state.maximized {
             WindowBounds::Maximized(state.window_bounds)
+        } else if state.tiling.is_tiled() {
+            WindowBounds::Windowed(state.window_bounds)
         } else {
-            drop(state);
-            WindowBounds::Windowed(self.bounds())
+            WindowBounds::Windowed(state.bounds)
         }
     }
 

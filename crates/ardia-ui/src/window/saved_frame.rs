@@ -50,7 +50,9 @@ pub fn restore(options: &mut WindowOptions, saved: &BrowserWindow, cx: &App) {
     let Some(WindowBounds::Windowed(mut bounds)) = options.window_bounds else {
         return;
     };
-    if saved.frame.is_some() {
+    if saved.frame.is_some() && cx.compositor_name() == super::WAYLAND_COMPOSITOR {
+        bounds = Bounds::centered(None, bounds.size, cx);
+    } else if saved.frame.is_some() {
         let displays = cx.displays();
         let shapes: Vec<Display> = displays
             .iter()
@@ -250,6 +252,31 @@ mod tests {
                 matches!(options.window_bounds, Some(WindowBounds::Maximized(_))),
                 maximized
             );
+        }
+    }
+
+    #[gpui::test]
+    fn the_last_resize_survives_a_restart_even_when_quitting_immediately(cx: &mut TestAppContext) {
+        if ardia_state::platform::Platform::current().is_mac() {
+            return;
+        }
+        let mut browser = crate::tests::support::Browser::open(cx);
+        for (quit_now, width) in [(false, 1064.), (true, 1136.)] {
+            let wanted = size(px(width), px(684.));
+            for dimensions in [size(px(1024.), px(650.)), wanted] {
+                cx.simulate_window_resize(browser.handle.into(), dimensions);
+                cx.run_until_parked();
+            }
+            if quit_now {
+                flush_all();
+            } else {
+                cx.executor().advance_clock(SAVE_DEBOUNCE);
+                cx.run_until_parked();
+            }
+            browser = browser.reopened(cx);
+            let reopened = browser.update(cx, |_, window, _| window.bounds().size);
+            assert_eq!(reopened, wanted);
+            assert!(!flush(&browser.window));
         }
     }
 

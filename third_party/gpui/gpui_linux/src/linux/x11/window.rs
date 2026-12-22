@@ -19,7 +19,7 @@ use x11rb::{
     connection::Connection,
     cookie::{Cookie, VoidCookie},
     errors::ConnectionError,
-    properties::{WmHints, WmSizeHints},
+    properties::{WmHints, WmSizeHints, WmSizeHintsSpecification},
     protocol::{
         sync,
         xinput::{self, ConnectionExt as _},
@@ -88,11 +88,10 @@ x11rb::atom_manager! {
     }
 }
 
-fn query_render_extent(
-    xcb: &Rc<XCBConnection>,
-    x_window: xproto::Window,
+fn render_extent(
+    request: Result<Cookie<'_, Rc<XCBConnection>, xproto::GetGeometryReply>, ConnectionError>,
 ) -> anyhow::Result<Size<DevicePixels>> {
-    let reply = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window))?;
+    let reply = get_reply(|| "X11 GetGeometry failed.", request)?;
     Ok(Size {
         width: DevicePixels(reply.width as i32),
         height: DevicePixels(reply.height as i32),
@@ -277,6 +276,7 @@ pub struct X11WindowState {
     pub(crate) counter_id: sync::Counter,
     pub(crate) last_sync_counter: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
+    restore_bounds: Bounds<Pixels>,
     pub(crate) scale_factor: f32,
     /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
     /// outlive the window, which a display mode switch relies on.
@@ -792,7 +792,7 @@ impl X11WindowState {
                 let config = WgpuSurfaceConfig {
                     // Note: this has to be done after the GPU init, or otherwise
                     // the sizes are immediately invalidated.
-                    size: query_render_extent(xcb, x_window)?,
+                    size: render_extent(xcb.get_geometry(x_window))?,
                     // We set it to transparent by default, even if we have client-side
                     // decorations, since those seem to work on X11 even without `true` here.
                     // If the window appearance changes, then the renderer will get updated
@@ -809,6 +809,14 @@ impl X11WindowState {
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size();
             let mut size_hints = WmSizeHints::new();
+            if matches!(params.kind, WindowKind::Normal | WindowKind::Floating) {
+                size_hints.position = Some((
+                    WmSizeHintsSpecification::ProgramSpecified,
+                    bounds.origin.x.0,
+                    bounds.origin.y.0,
+                ));
+                size_hints.win_gravity = Some(xproto::Gravity::STATIC);
+            }
             if let Some(size) = params.window_min_size {
                 size_hints.min_size =
                     Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
@@ -851,6 +859,7 @@ impl X11WindowState {
                 x_screen_index,
                 visual_id: visual.id,
                 bounds: bounds.to_pixels(scale_factor),
+                restore_bounds: bounds.to_pixels(scale_factor),
                 scale_factor,
                 renderer: Some(renderer),
                 render_xcb: Rc::clone(render_xcb),
@@ -1474,9 +1483,18 @@ impl X11WindowStatePtr {
     }
 
     pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
-        let root = self.state.borrow().x_root_window;
+        let state = self.state.borrow_mut();
+        let root = state.x_root_window;
+        let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
+        let is_resize = bounds.size != state.bounds.size;
         let origin_request = self.xcb.translate_coordinates(self.x_window, root, 0, 0);
-        let gpu_size = query_render_extent(&self.xcb, self.x_window);
+        let extent_request = self.xcb.get_geometry(self.x_window);
+        if is_resize {
+            self.set_wm_properties(state)?;
+        } else {
+            drop(state);
+        }
+        let gpu_size = render_extent(extent_request);
         let origin_on_screen = get_reply(
             || "X11 TranslateCoordinates to the root window failed.",
             origin_request,
@@ -1489,12 +1507,8 @@ impl X11WindowStatePtr {
             Ok(Point::new(i32::from(reply.dst_x), i32::from(reply.dst_y)))
         })
         .log_err();
-        let (is_resize, content_size, scale_factor) = {
+        let (content_size, scale_factor) = {
             let mut state = self.state.borrow_mut();
-            let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
-
-            let is_resize = bounds.size.width != state.bounds.size.width
-                || bounds.size.height != state.bounds.size.height;
 
             match origin_on_screen {
                 Some(origin) => {
@@ -1507,11 +1521,19 @@ impl X11WindowStatePtr {
                 None => state.bounds = bounds,
             }
 
+            if !state.fullscreen
+                && !state.maximized_vertical
+                && !state.maximized_horizontal
+                && !state.hidden
+            {
+                state.restore_bounds = state.bounds;
+            }
+
             let gpu_size = gpu_size?;
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(gpu_size);
             }
-            let result = (is_resize, state.content_size(), state.scale_factor);
+            let result = (state.content_size(), state.scale_factor);
             if let Some(value) = state.last_sync_counter.take() {
                 check_reply(
                     || "X11 sync SetCounter failed.",
@@ -1653,19 +1675,19 @@ impl PlatformWindow for X11Window {
 
     fn window_bounds(&self) -> WindowBounds {
         let state = self.0.state.borrow();
-        if self.is_maximized() {
-            WindowBounds::Maximized(state.bounds)
+        if state.fullscreen {
+            WindowBounds::Fullscreen(state.restore_bounds)
+        } else if state.maximized_vertical && state.maximized_horizontal {
+            WindowBounds::Maximized(state.restore_bounds)
         } else {
             WindowBounds::Windowed(state.bounds)
         }
     }
 
     fn inner_window_bounds(&self) -> WindowBounds {
-        let state = self.0.state.borrow();
-        if self.is_maximized() {
-            WindowBounds::Maximized(state.bounds)
-        } else {
-            let mut bounds = state.bounds;
+        let placement = self.window_bounds();
+        if let WindowBounds::Windowed(mut bounds) = placement {
+            let state = self.0.state.borrow();
             let [left, right, top, bottom] = state.last_insets;
 
             let [left, right, top, bottom] = [
@@ -1681,6 +1703,8 @@ impl PlatformWindow for X11Window {
             bounds.size.height -= top + bottom;
 
             WindowBounds::Windowed(bounds)
+        } else {
+            placement
         }
     }
 
@@ -1979,6 +2003,23 @@ impl PlatformWindow for X11Window {
 
     fn zoom(&self) {
         let state = self.0.state.borrow();
+        if !state.mapped_by_client {
+            check_reply(
+                || "X11 setting initial maximized state failed.",
+                self.0.xcb.change_property32(
+                    xproto::PropMode::APPEND,
+                    self.0.x_window,
+                    state.atoms._NET_WM_STATE,
+                    xproto::AtomEnum::ATOM,
+                    &[
+                        state.atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                        state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+                    ],
+                ),
+            )
+            .log_err();
+            return;
+        }
         self.set_wm_hints(
             || "X11 SendEvent to maximize a window failed.",
             zoom_hint(state.maximized_vertical, state.maximized_horizontal),

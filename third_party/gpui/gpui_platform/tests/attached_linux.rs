@@ -435,6 +435,7 @@ mod linux_host {
         } else {
             a_window_opens_at_the_origin_it_asked_for(&host, &platform, &engine);
             a_window_moved_and_resized_at_once_reports_where_it_is(&host, &platform, &engine);
+            maximized_and_fullscreen_windows_keep_their_normal_bounds(&host, &platform, &engine);
             a_framed_window_reports_its_place_on_the_screen(&host, &platform, &engine);
             a_pointer_move_between_two_window_moves_lands_where_the_pointer_was(
                 &host, &platform, &engine,
@@ -2015,6 +2016,61 @@ mod linux_host {
         );
         drop(window);
         host.pump_for(Duration::from_millis(20));
+    }
+
+    fn maximized_and_fullscreen_windows_keep_their_normal_bounds(
+        host: &PollLoop,
+        platform: &Rc<dyn Platform>,
+        engine: &RustConnection,
+    ) {
+        let maximized = [
+            atom(engine, b"_NET_WM_STATE_MAXIMIZED_VERT"),
+            atom(engine, b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+        ];
+        let fullscreen = [atom(engine, b"_NET_WM_STATE_FULLSCREEN")];
+        for (index, (atoms, wrap)) in [
+            (&maximized[..], WindowBounds::Maximized as fn(_) -> _),
+            (&fullscreen[..], WindowBounds::Fullscreen),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for resize_first in [false, true] {
+                let id = 110 + index as u64 * 2 + u64::from(resize_first);
+                let (window, xid) = open_window(platform, id);
+                host.pump_until(|| is_viewable(engine, xid), "the window to map");
+                let normal = window.bounds();
+                let enlarged = [0, 0, 1050, 800];
+                if resize_first {
+                    place(engine, xid, enlarged);
+                }
+                engine
+                    .change_property32(
+                        xproto::PropMode::REPLACE,
+                        xid,
+                        atom(engine, b"_NET_WM_STATE"),
+                        xproto::AtomEnum::ATOM,
+                        atoms,
+                    )
+                    .unwrap();
+                engine.sync().unwrap();
+                if !resize_first {
+                    place(engine, xid, enlarged);
+                }
+                host.pump_until(
+                    || {
+                        device_bounds(window.as_ref()) == enlarged
+                            && (window.is_maximized() || window.is_fullscreen())
+                    },
+                    "the window manager's state and geometry",
+                );
+                assert_eq!(
+                    window.window_bounds(),
+                    wrap(normal),
+                    "resize first {resize_first}"
+                );
+            }
+        }
     }
 
     fn a_pointer_move_between_two_window_moves_lands_where_the_pointer_was(
