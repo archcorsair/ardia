@@ -442,6 +442,7 @@ export async function launch(options, smoke) {
     const base = { ...process.env, HOME: home, ARDIA_BACKGROUND: "1", ARDIA_DATA_DIR: dataDir, ARDIA_LOG: "info,ardia_app=debug", [smoke.RUN_MARKER]: marker, ...options.env };
     const { command, args, env } = smoke.displayLaunch({ xvfb: !options.xDisplay, noSandbox: options.noSandbox }, layout.launcher, options.xDisplay ? { ...base, DISPLAY: options.xDisplay } : base);
     let words = [command, ...args];
+    if (options.cgroup) words = ["bash", "-c", `echo $$ | sudo -n tee ${options.cgroup}/cgroup.procs > /dev/null || exit 9; exec "$0" "$@"`, ...words];
     if (options.ownSession) {
       for (const [name, folder] of [["XDG_DATA_HOME", "share"], ["XDG_RUNTIME_DIR", "run"]]) mkdirSync((env[name] = join(work, folder)), { mode: 0o700 });
       words = [join(options.repo, "scripts/linux/keyring-session"), ...words];

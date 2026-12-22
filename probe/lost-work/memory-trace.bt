@@ -1,0 +1,10 @@
+BEGIN { printf("READY\n"); }
+kprobe:filemap_fault /tid == $1/ { @fault_at = nsecs; @fault_name = str(((struct vm_fault *)arg0)->vma->vm_file->f_path.dentry->d_name.name); }
+kretprobe:filemap_fault /tid == $1 && @fault_at/ { if (nsecs - @fault_at > 200000) { printf("F %llu %llu %s\n", nsecs, nsecs - @fault_at, @fault_name); } @fault_at = 0; }
+kprobe:vfs_read /tid == $1/ { @read_at = nsecs; @read_name = str(((struct file *)arg0)->f_path.dentry->d_name.name); }
+kretprobe:vfs_read /tid == $1 && @read_at/ { if (nsecs - @read_at > 200000) { printf("R %llu %llu %s\n", nsecs, nsecs - @read_at, @read_name); } @read_at = 0; }
+kprobe:do_swap_page /tid == $1/ { @swap_at = nsecs; }
+kretprobe:do_swap_page /tid == $1 && @swap_at/ { if (nsecs - @swap_at > 200000) { printf("S %llu %llu swap\n", nsecs, nsecs - @swap_at); } @swap_at = 0; }
+tracepoint:vmscan:mm_vmscan_memcg_reclaim_begin /tid == $1/ { @reclaim_at = nsecs; }
+tracepoint:vmscan:mm_vmscan_memcg_reclaim_end /tid == $1 && @reclaim_at/ { if (nsecs - @reclaim_at > 200000) { printf("M %llu %llu reclaim\n", nsecs, nsecs - @reclaim_at); } @reclaim_at = 0; }
+END { clear(@fault_at); clear(@fault_name); clear(@read_at); clear(@read_name); clear(@swap_at); clear(@reclaim_at); }

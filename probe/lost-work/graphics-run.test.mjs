@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { describeStall, parse, passes, percentiles, stalls, swayMessage, xwaylandWindows } from "./graphics-run.mjs";
+import { describeStall, parse, parseReads, passes, percentiles, readsBetween, stalls, swayMessage, xwaylandWindows } from "./graphics-run.mjs";
 
 test("waits that overlap are one freeze, with what came before it", () => {
   const events = [
@@ -37,4 +37,13 @@ test("update passes are counted from the app's own log, inside the watched time 
   const log = [line(1), line(61), line(62), line(70, "something else"), line(130), line(400)].join("");
   assert.deepEqual(passes(log, at(60), at(180)), { count: 3, perSecond: 0.025, quietest: 1, busiest: 2 });
   assert.equal(passes("", at(0), at(60)).count, 0);
+});
+
+test("a long wait says what the main thread was reading", () => {
+  const reads = parseReads(["READY", "F 2000000000 5000000 NotoSans-Bold.ttf", "F 2100000000 7000000 libardia_app.so", "S 2200000000 900000000 swap", "R 2300000000 1000000 resources.pak", "M 2400000000 2000000 reclaim", "F 9000000000 5000000 libc.so.6"].join("\n"));
+  assert.deepEqual(reads.map(({ kind }) => kind), ["fonts", "Ardia's own code and resources", "its swapped memory", "Ardia's own code and resources", "making room for new memory", "system libraries"]);
+  assert.equal(readsBetween(reads, 1_900, 2_500), "its swapped memory 0.9 s in 1 waits; Ardia's own code and resources 0.0 s in 2 waits, 2 files; fonts 0.0 s in 1 waits, 1 files; making room for new memory 0.0 s in 1 waits");
+  assert.match(describeStall({ from: 1_900, to: 2_500, ms: 600, by: ["click"], before: [], during: [], main: [] }, 0, reads), /reading: its swapped memory 0\.9 s/);
+  assert.equal(readsBetween([], 0, 1), "no waits over 0.2 ms seen");
+  assert.equal(parse(["--app", "/a", "--out", "/b", "--squeeze", "yes"]).squeeze, true);
 });
