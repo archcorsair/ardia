@@ -3,7 +3,7 @@ import { after, describe, test } from "node:test";
 import vm from "node:vm";
 
 import { doneColour, startColour } from "./pages.mjs";
-import { SUBJECTS, canAskAgain, colourArea, expected, keptOnMaximum, parseArgs, patiently, pause, run, sleepReasons, verdictOf } from "./memory-saver.mjs";
+import { SUBJECTS, canAskAgain, colourArea, expected, keptOnMaximum, parseArgs, patiently, pause, run, showsBrowserMessage, sleepReasons, verdictOf } from "./memory-saver.mjs";
 
 const PROTECTED = new Set(["edit", "receipt", "socket", "lock", "download"]);
 
@@ -274,6 +274,18 @@ test("a page that doesn't load is named, saved while it hangs, and fails the run
   assert.equal(later.code, 3, later.text);
   assert.match(later.text, /^NOT EVERY PAGE LOADED {2}plain-last \(opened again\)$/m);
   assert.ok(later.fake.saves.some(({ why }) => why === "not-loaded-plain-last"));
+});
+
+test("only a white page with the browser's own text counts as its resubmission page", () => {
+  const frame = (dark, fill) => {
+    const pixels = Buffer.alloc(1280 * 1024 * 3, fill);
+    for (let at = 0; at < dark; at += 1) pixels.fill(60, ((400 + Math.floor(at / 400)) * 1280 + 500 + (at % 400)) * 3, ((400 + Math.floor(at / 400)) * 1280 + 501 + (at % 400)) * 3);
+    return { width: 1280, height: 1024, pixels };
+  };
+  assert.equal(showsBrowserMessage(frame(1_980, 255)), true);
+  assert.equal(showsBrowserMessage(frame(0, 255)), false);
+  assert.equal(showsBrowserMessage(frame(163, 255)), false);
+  assert.equal(showsBrowserMessage(frame(1_980, 200)), false);
 });
 
 test("a silent Ardia is waited for and saved before anyone gives up", async () => {

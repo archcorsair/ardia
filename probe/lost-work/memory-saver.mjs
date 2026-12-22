@@ -184,6 +184,20 @@ export function parseArgs(argv) {
   return options;
 }
 
+export function showsBrowserMessage({ width, height, pixels }) {
+  let dark = 0;
+  let white = 0;
+  let all = 0;
+  for (let y = Math.floor(height * 0.25); y < height * 0.6; y += 1) for (let x = Math.floor(width * 0.3); x < width * 0.85; x += 1) {
+    const at = (y * width + x) * 3;
+    const [r, g, b] = [pixels[at], pixels[at + 1], pixels[at + 2]];
+    all += 1;
+    if (Math.max(r, g, b) < 130 && Math.max(r, g, b) - Math.min(r, g, b) < 12) dark += 1;
+    if (Math.min(r, g, b) > 250) white += 1;
+  }
+  return white > all * 0.8 && dark > 1_000 && dark < all * 0.2;
+}
+
 export function verdictOf({ before, answer, kind }) {
   if (kind === "draft") return answer?.state === "restored" ? "safe" : "gone";
   return answer?.id === before.id ? "kept" : "lost";
@@ -313,8 +327,14 @@ export async function run(app, { subjects = SUBJECTS, expect = "any", waitMs, wa
   const hear = async (mark, name) => {
     const from = Date.now();
     const quick = await hearQuickly(mark, name);
-    const resubmits = async () => /resubmission/i.test((await row(name))?.title ?? "");
-    if (quick || (await resubmits())) {
+    const resubmits = async () => {
+      if (server.page(name).kind !== "form") return false;
+      const title = (await row(name))?.title ?? "";
+      return /resubmission/i.test(title) || (title === new URL(server.url(name)).hostname && showsBrowserMessage(await app.capture()));
+    };
+    const asksAgain = !quick && (await resubmits());
+    if (asksAgain) print(`NOTE  ${name}, opened again: the browser shows its own "Confirm Form Resubmission" page, which is meant to happen, so it isn't a page that didn't load`);
+    if (quick || asksAgain) {
       openings.push({ name, took: Date.now() - from });
       return quick;
     }
