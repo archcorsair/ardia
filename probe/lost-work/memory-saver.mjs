@@ -106,7 +106,7 @@ export function serverSaw(facts, lockHeld) {
   const parts = [`GET ${facts.gets}`, `POST ${facts.posts}`];
   if (facts.socket) parts.push(`socket ${facts.socket.open ? "open" : "closed"} (${facts.socket.answered} of ${facts.socket.sent} updates answered)`);
   if (facts.download) parts.push(`download ${facts.download.open ? "still open" : "cut off"} at ${facts.download.sent} bytes`);
-  if (facts.upload) parts.push(`upload ${facts.upload.ended} at ${facts.upload.received} of ${facts.upload.declared} bytes`);
+  if (facts.upload) parts.push(`upload ${facts.upload.ended} at ${facts.upload.received} of ${facts.upload.declared} bytes${facts.upload.at ? `, ${Math.round((facts.upload.at - facts.upload.started) / 1000)} s after it started, at ${new Date(facts.upload.at).toISOString().slice(11, 19)}` : ""}`);
   if (lockHeld !== undefined) parts.push(`lock ${lockHeld ? "still held" : "gone"}`);
   return parts.join(", ");
 }
@@ -446,14 +446,14 @@ export async function launch(options, smoke) {
       for (const [name, folder] of [["XDG_DATA_HOME", "share"], ["XDG_RUNTIME_DIR", "run"]]) mkdirSync((env[name] = join(work, folder)), { mode: 0o700 });
       words = [join(options.repo, "scripts/linux/keyring-session"), ...words];
     }
-    const proc = spawn(words[0], words.slice(1), { cwd: layout.runtime, env, detached: true, stdio: ["ignore", "ignore", "pipe"] });
+    const proc = spawn(words[0], words.slice(1), { cwd: layout.runtime, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     proc.on("exit", (code, signal) => (exit = { code, signal }));
     proc.on("error", (error) => (exit = { error: error.message }));
-    proc.stderr.setEncoding("utf8");
-    proc.stderr.on("data", (chunk) => {
+    const heard = (chunk) => {
       stderr += chunk;
       for (const line of chunk.split("\n")) if (/slept|stays awake|trim|pressure|update|sav(e|ing)|sweep|sync|gpu|watchdog|software|compositor|crash/i.test(line)) note("app", { line: line.replace(/\x1b\[[0-9;]*m/g, "").trim().slice(0, 300) });
-    });
+    };
+    for (const stream of [proc.stdout, proc.stderr]) stream.setEncoding("utf8").on("data", heard);
     family = smoke.watchProcessFamily(proc.pid, { marker });
     const check = () => {
       if (exit) throw new NoResult(`Ardia ended early: ${JSON.stringify(exit)}\n${stderr.slice(-3000)}`);

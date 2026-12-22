@@ -164,7 +164,7 @@ export async function startPages(specs, { updateMs = 20_000, stepMs = 2_000 } = 
     }
     if (route === "upload") {
       fact.posts += 1;
-      const upload = { open: true, received: 0, declared: Number(req.headers["content-length"] ?? 0), ended: "still going" };
+      const upload = { open: true, received: 0, declared: Number(req.headers["content-length"] ?? 0), ended: "still going", started: Date.now(), at: null };
       fact.upload = upload;
       const stop = every(stepMs, () => {
         const part = req.read(UPLOAD_STEP) ?? req.read();
@@ -181,11 +181,12 @@ export async function startPages(specs, { updateMs = 20_000, stepMs = 2_000 } = 
         stop();
         upload.open = false;
         upload.ended = "complete";
+        upload.at = Date.now();
         res.writeHead(200).end("saved");
       });
       req.on("close", () => {
         stop();
-        if (upload.open) upload.ended = "cut off";
+        if (upload.open) Object.assign(upload, { ended: "cut off", at: Date.now() });
         upload.open = false;
       });
       req.on("error", () => {});
@@ -195,6 +196,7 @@ export async function startPages(specs, { updateMs = 20_000, stepMs = 2_000 } = 
     res.writeHead(404).end();
   });
 
+  server.requestTimeout = 0;
   server.on("upgrade", (req, socket) => {
     const name = req.url.split("/").pop();
     const fact = facts.get(name);
@@ -238,7 +240,7 @@ export async function startPages(specs, { updateMs = 20_000, stepMs = 2_000 } = 
     page: (name) => byName.get(name),
     facts: (name) => {
       const { gets, posts, socket, upload, download } = facts.get(name);
-      return { gets, posts, socket: socket && { ...socket }, upload: upload && { open: upload.open, received: upload.received, declared: upload.declared, ended: upload.ended }, download: download && { ...download } };
+      return { gets, posts, socket: socket && { ...socket }, upload: upload && { open: upload.open, received: upload.received, declared: upload.declared, ended: upload.ended, started: upload.started, at: upload.at }, download: download && { ...download } };
     },
     reports: (name, type) => reports.filter((report) => (!name || report.name === name) && (!type || report.type === type)),
     mark: () => reports.length,
