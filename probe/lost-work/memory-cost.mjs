@@ -103,6 +103,27 @@ export async function side(app, pages, server, { ready = async () => {}, settleM
   return { settled, before, after, awake: awake.map((name) => ({ name, why: reasons.get(tabs.get(name))?.at(-1) ?? "no line about this tab" })), opened: pages.length };
 }
 
+export function pressure(meminfo, psi) {
+  const field = (name) => Number(new RegExp(`^${name}:\\s+(\\d+)`, "m").exec(meminfo)[1]) / MIB;
+  const line = (kind) => /avg10=([\d.]+) .*total=(\d+)/.exec(new RegExp(`^${kind} .*`, "m").exec(psi)?.[0] ?? "");
+  const [some, full] = [line("some"), line("full")];
+  if (!some) throw new NoResult("this machine doesn't report memory pressure");
+  return { free: field("MemAvailable"), total: field("MemTotal"), swapUsed: field("SwapTotal") - field("SwapFree"), some: Number(some[2]) / 1000, someAvg: Number(some[1]), full: full ? Number(full[2]) / 1000 : 0 };
+}
+
+export function roundPressure(samples) {
+  const [first, last] = [samples[0], samples.at(-1)];
+  const stalled = last.some - first.some;
+  const free = Math.min(...samples.map((sample) => sample.free));
+  const busiest = Math.max(...samples.map((sample) => sample.someAvg));
+  const why = [];
+  if (free < first.total * 0.2) why.push(`free memory fell to ${mib(free)}`);
+  if (busiest >= 1) why.push(`tasks waited for memory ${busiest}% of some 10 seconds`);
+  if (stalled > 1_000) why.push(`tasks waited ${stalled.toFixed(0)} ms for memory in all`);
+  if (last.swapUsed - first.swapUsed > 64) why.push(`${mib(last.swapUsed - first.swapUsed)} went to swap`);
+  return { valid: why.length === 0, why, text: `lowest free memory ${mib(free)} of ${mib(first.total)}; tasks waited ${stalled.toFixed(0)} ms for memory in all, at most ${busiest}% of any 10 seconds` };
+}
+
 const mib = (value) => `${value.toFixed(0)} MiB`;
 const range = (values) => {
   const sorted = [...values].sort((a, b) => a - b);
@@ -154,7 +175,7 @@ async function main() {
   };
   const smoke = await import(pathToFileURL(join(options.repo, "scripts/linux/smoke-gpui.mjs")).href);
   const keep = keptOnMaximum(totalmem());
-  const available = () => Number(/MemAvailable:\s+(\d+)/.exec(readFileSync("/proc/meminfo", "utf8"))[1]) / MIB;
+  const sample = () => pressure(readFileSync("/proc/meminfo", "utf8"), readFileSync("/proc/pressure/memory", "utf8"));
   print(`SET UP   ${pagesFor(keep).length} tabs, same order in both builds: ${pagesFor(keep).map(({ name }) => name).join(", ")}`);
   const rounds = [];
   let code = 0;
@@ -163,8 +184,8 @@ async function main() {
     const order = round % 2 ? ["without", "with"] : ["with", "without"];
     const apps = {};
     const servers = [];
-    let lowest = available();
-    const watch = setInterval(() => (lowest = Math.min(lowest, available())), 5_000);
+    const samples = [sample()];
+    const watch = setInterval(() => samples.push(sample()), 2_000);
     let arrived = 0;
     let free;
     const both = new Promise((done) => (free = done));
@@ -176,7 +197,7 @@ async function main() {
     try {
       for (const label of order) {
         cpSync(options[label], join(work, label), { recursive: true, verbatimSymlinks: true });
-        apps[label] = await launch({ app: join(work, label), out: join(options.out, `round-${round}-${label}`), noSandbox: false, env: {} }, smoke);
+        apps[label] = await launch({ app: join(work, label), out: join(options.out, `round-${round}-${label}`), repo: options.repo, ownSession: true, noSandbox: false, env: {} }, smoke);
       }
       const results = await Promise.all(order.map(async (label) => {
         const pages = pagesFor(keep);
@@ -187,12 +208,15 @@ async function main() {
       const result = Object.fromEntries(results);
       for (const label of ["without", "with"]) {
         const { settled, awake, before, after } = result[label];
-        print(`ROUND ${round}  ${label.padEnd(7)} ${awake.length} tabs awake, ${after.rendererCount} page processes; ${mib(before.total)} before, ${mib(after.total)} after${settled ? "" : "; NOT SETTLED"}`);
+        print(`ROUND ${round}  ${label.padEnd(7)} ${awake.length} of ${result[label].opened} tabs awake when measured, ${after.rendererCount} page processes; ${mib(before.total)} before, ${mib(after.total)} after${settled ? "" : "; NOT SETTLED"}`);
         for (const { name, why } of awake) print(`           awake: ${name.padEnd(16)} ${why}`);
         if (!settled) throw new NoResult(`the ${label} build was still putting tabs to sleep`);
       }
-      print(`ROUND ${round}  lowest free memory on the machine ${mib(lowest)}`);
-      if (lowest < 3072) throw new NoResult("the machine ran short of memory, which changes what Memory Saver does");
+      samples.push(sample());
+      const memory = roundPressure(samples);
+      writeFileSync(join(options.out, `round-${round}-pressure.json`), JSON.stringify(samples));
+      print(`ROUND ${round}  ${memory.valid ? "VALID" : "NOT VALID"}  ${memory.text}`);
+      if (!memory.valid) throw new NoResult(`the machine ran short of memory (${memory.why.join("; ")}), so one app can have changed what the other did; run the two apps in separate jobs`);
       rounds.push(result);
     } catch (error) {
       code = 3;

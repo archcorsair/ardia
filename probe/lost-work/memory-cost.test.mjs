@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { MIX, pagesFor, parseProcesses, side, summary, totals } from "./memory-cost.mjs";
+import { MIX, pagesFor, parseProcesses, pressure, roundPressure, side, summary, totals } from "./memory-cost.mjs";
 import { startPages } from "./pages.mjs";
 import { FakeApp } from "./memory-saver.test.mjs";
 
@@ -55,4 +55,18 @@ test("the same tabs awake in both gives no cost per tab, and sleeps that never s
   const same = await drive(() => true);
   assert.match(summary([{ without: same, with: same }], 4).join("\n"), /PER TAB {2}no number/);
   assert.equal((await drive(() => true, { limitMs: 50 })).settled, false);
+});
+
+test("a round only counts when nothing on the machine waited for memory", () => {
+  const psi = (some, avg = "0.00") => `some avg10=${avg} avg60=0.00 avg300=0.00 total=${some}\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n`;
+  const at = (free, some, avg, swapFree = 4194304) => pressure(`MemTotal:       16777216 kB\nMemFree: 1 kB\nMemAvailable:   ${free * 1024} kB\nSwapTotal:   4194304 kB\nSwapFree:   ${swapFree} kB\n`, psi(some, avg));
+  assert.deepEqual(at(8000, 5000), { free: 8000, total: 16384, swapUsed: 0, some: 5, someAvg: 0, full: 0 });
+  const calm = roundPressure([at(12000, 5000), at(6000, 9000), at(7000, 9000)]);
+  assert.equal(calm.valid, true);
+  assert.match(calm.text, /lowest free memory 6000 MiB of 16384 MiB; tasks waited 4 ms/);
+  assert.match(roundPressure([at(12000, 0), at(3000, 0)]).why[0], /free memory fell to 3000 MiB/);
+  assert.match(roundPressure([at(12000, 0), at(9000, 900000, "4.20"), at(9000, 900000)]).why[0], /4.2% of some 10 seconds/);
+  assert.match(roundPressure([at(12000, 0), at(9000, 2000000)]).why[0], /waited 2000 ms/);
+  assert.match(roundPressure([at(12000, 0), at(9000, 0, "0.00", 3145728)]).why[0], /1024 MiB went to swap/);
+  assert.throws(() => pressure("MemAvailable: 1 kB\nMemTotal: 1 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n", ""), /doesn't report memory pressure/);
 });

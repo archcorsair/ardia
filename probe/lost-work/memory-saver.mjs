@@ -441,7 +441,12 @@ export async function launch(options, smoke) {
     const marker = randomUUID();
     const base = { ...process.env, HOME: home, ARDIA_BACKGROUND: "1", ARDIA_DATA_DIR: dataDir, ARDIA_LOG: "info,ardia_app=debug", [smoke.RUN_MARKER]: marker, ...options.env };
     const { command, args, env } = smoke.displayLaunch({ xvfb: true, noSandbox: options.noSandbox }, layout.launcher, base);
-    const proc = spawn(command, args, { cwd: layout.runtime, env, detached: true, stdio: ["ignore", "ignore", "pipe"] });
+    let words = [command, ...args];
+    if (options.ownSession) {
+      for (const [name, folder] of [["XDG_DATA_HOME", "share"], ["XDG_RUNTIME_DIR", "run"]]) mkdirSync((env[name] = join(work, folder)), { mode: 0o700 });
+      words = [join(options.repo, "scripts/linux/keyring-session"), ...words];
+    }
+    const proc = spawn(words[0], words.slice(1), { cwd: layout.runtime, env, detached: true, stdio: ["ignore", "ignore", "pipe"] });
     proc.on("exit", (code, signal) => (exit = { code, signal }));
     proc.on("error", (error) => (exit = { error: error.message }));
     proc.stderr.setEncoding("utf8");

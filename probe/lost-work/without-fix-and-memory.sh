@@ -7,6 +7,6 @@ tar -xzOf "$AGENT_DOWNLOADS/$FIX_ARTIFACT/artifact.tgz" ./app-with-fix.tar.zst |
 [ -d "$apps/with-fix" ] || { echo "NO RESULT  the app with the fix isn't there"; exit 3; }
 bash "$here/run.sh" "$apps/without-fix" "$out/without-fix" --expect lost --label 1677fc5d08; echo "without-fix exit $?"
 echo "memory starts $(date -u +%T)"
-work=$(mktemp -d); mkdir -m 700 "$work/run"; mkdir "$work/data"
-XDG_DATA_HOME=$work/data XDG_RUNTIME_DIR=$work/run scripts/linux/keyring-session node "$here/memory-cost.mjs" --without "$apps/without-fix" --with "$apps/with-fix" --out "$out/memory"; echo "memory exit $?"
+
+node "$here/memory-cost.mjs" --without "$apps/without-fix" --with "$apps/with-fix" --out "$out/memory"; echo "memory exit $?"
 echo "finished $(date -u +%T)"
