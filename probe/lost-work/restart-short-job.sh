@@ -11,5 +11,5 @@ bash "$here/make-app.sh" "$BEFORE" published "$bins" "$apps/before" || exit 3
 OTHER_ENGINE=$ENGINE_KEY bash "$here/make-app.sh" "$BEFORE" "$AGENT_DOWNLOADS/$ENGINE_RUN/engine-dev-linux-x64" "$bins" "$apps/new-engine" || exit 3
 echo "apps ready $(date -u +%T); both use the same CI app from ${BEFORE:0:10}, only the engine differs"
 work=$(mktemp -d); mkdir -m 700 "$work/run" "$work/share"; status=0
-XDG_DATA_HOME=$work/share XDG_RUNTIME_DIR=$work/run scripts/linux/keyring-session node "$here/restart.mjs" --out "$out" "published engine=$apps/before" "new engine=$apps/new-engine" || status=$?
+XDG_DATA_HOME=$work/share XDG_RUNTIME_DIR=$work/run scripts/linux/keyring-session node "$here/restart.mjs" --out "$out" --how "${HOW:-quit,stay}" "published engine=$apps/before" "new engine=$apps/new-engine" || status=$?
 echo "restart exit $status, finished $(date -u +%T)"; exit "$status"

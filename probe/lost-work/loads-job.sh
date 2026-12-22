@@ -10,5 +10,5 @@ bash "$here/make-app.sh" "$BASE" published "$AGENT_DOWNLOADS/$BASE_RUN/linux-ci-
 tar -xzOf "$AGENT_DOWNLOADS/$FIX_ARTIFACT/artifact.tgz" ./app-with-fix.tar.zst | tar -I zstd -xf - -C "$apps"; [ -d "$apps/with-fix" ] || { echo "NO RESULT  the app with the fix isn't there"; exit 3; }
 echo "apps ready $(date -u +%T)"; status=0
 tar -C "$apps" -I "zstd -T0 -3" -cf "$out/apps.tar.zst" without with-fix; (cd "$out" && sha256sum apps.tar.zst | tee apps.tar.zst.sha256)
-node "$here/loads.mjs" --out "$out" --loads "${LOADS:-8}" --minutes 12 --beside "${BESIDE:-no}" "with the fix=$apps/with-fix" "1677fc5d08=$apps/without" || status=$?
+node "$here/loads.mjs" --out "$out" --loads "${LOADS:-7}" --minutes 9 --together "${TOGETHER:-7}" --beside "${BESIDE:-no}" "with the fix=$apps/with-fix" "1677fc5d08=$apps/without" || status=$?
 echo "loads exit $status, finished $(date -u +%T)"; exit "$status"

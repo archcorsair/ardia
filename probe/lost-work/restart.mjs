@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { NoResult, colourArea, launch, loadPage, pause, sleepReasons } from "./memory-saver.mjs";
 import { startColour } from "./pages.mjs";
 
-const USAGE = `usage: node restart.mjs --out DIR [--repo DIR] NAME=APP-FOLDER...
+const USAGE = `usage: node restart.mjs --out DIR [--repo DIR] [--how quit,kill,stay] NAME=APP-FOLDER...
 
 Types with real keys into three places of a page with a leave warning, restarts Ardia on the same profile (once by quitting,
 once by killing it), touches nothing, lets Memory Saver put the page to sleep, opens it again, and says for each place whether
@@ -18,7 +17,8 @@ the text was lost by the restart or by the sleep. Exits 0 when every session gav
 export const PLACES = { area: "text area", block: "editable block", draft: "field that saves its own draft" };
 export const TYPED = { area: "alpha", block: "bravo", draft: "delta" };
 export const EDITORS = { found: "warns as soon as it finds text", always: "always warns", typed: "warns only after typing" };
-const FRONTS = 6;
+const FRONTS = 2;
+const kindOf = (name) => name.replace("control-", "");
 
 export function editorHtml(name, index) {
   const colour = (at) => `rgb(${startColour(index * 3 + at).join(", ")})`;
@@ -36,11 +36,11 @@ const warn = () => { if (!warning) addEventListener("beforeunload", ask); warnin
 const texts = () => ({ area: area.value, block: block.textContent, draft: draft.value });
 const report = (type) => fetch("/report", { method: "POST", keepalive: true, cache: "no-store",
   body: JSON.stringify({ name, id, type, warning, used: navigator.userActivation.hasBeenActive, discarded: document.wasDiscarded === true, texts: texts() }) }).catch(() => {});
-if (name === "always") warn();
+if (${JSON.stringify(kindOf(name))} === "always") warn();
 draft.value = localStorage.getItem("draft-" + name) ?? "";
 for (const place of [area, block, draft]) place.addEventListener("input", () => { warn(); localStorage.setItem("draft-" + name, draft.value); report("typed"); });
 document.addEventListener("visibilitychange", () => report(document.visibilityState === "visible" ? "shown" : "hidden"));
-addEventListener("load", () => setTimeout(() => { if (name === "found" && Object.values(texts()).some(Boolean)) warn(); report("loaded"); }, 700));
+addEventListener("load", () => setTimeout(() => { if (${JSON.stringify(kindOf(name))} === "found" && Object.values(texts()).some(Boolean)) warn(); report("loaded"); }, 700));
 </script></body></html>`;
 }
 
@@ -54,7 +54,7 @@ addEventListener("load", () => setTimeout(() => report("loaded"), 100));
 export async function startServer() {
   const reports = [];
   const asked = new Map();
-  const editors = Object.keys(EDITORS);
+  const editors = [...Object.keys(EDITORS), ...Object.keys(EDITORS).map((name) => `control-${name}`)];
   const server = http.createServer((req, res) => {
     const name = req.url.split("/").pop();
     if (req.method === "POST") {
@@ -78,11 +78,11 @@ export async function startServer() {
   };
 }
 
-export function judge(wanted, restarted, reopened) {
-  if (restarted !== wanted) return restarted === "" ? "lost by the restart" : `changed by the restart to "${restarted}"`;
+export function judge(restarted, reopened, controlRestarted, controlReopened) {
   if (reopened === undefined) return "UNCLEAR, the page never answered";
-  if (reopened === wanted) return "still there";
-  return reopened === "" ? "LOST BY THE SLEEP" : `CHANGED BY THE SLEEP to "${reopened}"`;
+  if (restarted !== controlRestarted) return `UNCLEAR, the control page had "${controlRestarted}" after the restart`;
+  if (reopened === controlReopened) return reopened ? "still there, like the control" : "gone in both, lost by the restart";
+  return `COUNTS: the control has "${controlReopened}", the slept page "${reopened}"`;
 }
 
 const until = async (app, test, ms, what) => {
@@ -107,16 +107,18 @@ async function type(app, server, name, index) {
   }
 }
 
-export async function session({ label, app: folder, how, options, smoke, startApp, print }) {
+export async function session({ label, app: folder, how, options, smoke, drive, print }) {
   const work = mkdtempSync(join(tmpdir(), "ardia-restart-"));
   const copy = join(work, "app");
   cpSync(folder, copy, { recursive: true, verbatimSymlinks: true });
   const server = await startServer();
   const lines = [];
   const say = (line) => lines.push(line);
-  const editors = Object.keys(EDITORS);
+  const slept = Object.keys(EDITORS);
+  const controls = slept.map((name) => `control-${name}`);
+  const editors = [...slept, ...controls];
   const fronts = Array.from({ length: FRONTS }, (_, at) => `front-${at + 1}`);
-  const start = (step) => startApp(() => launch({ app: copy, profile: work, out: join(options.out, `${label}-${how}-${step}`), repo: options.repo, noSandbox: false, env: {} }, smoke));
+  const start = (step) => launch({ app: copy, profile: work, out: join(options.out, `${label}-${how}-${step}`), repo: options.repo, noSandbox: false, env: {} }, smoke);
   let app = null;
   const loads = [];
   const timed = async (when, name, open, loaded) => {
@@ -127,7 +129,10 @@ export async function session({ label, app: folder, how, options, smoke, startAp
     if (one.tries > 1) say(`   SLOW LOAD  ${label}, ${how}, ${when}: a second try loaded ${name} in ${one.secondTry} ms`);
     return one;
   };
-  try {
+  let restart;
+  let tabs;
+  const restarted = {};
+  const prepare = async () => {
     app = await start("first");
     for (const [index, name] of editors.entries()) {
       await timed("first start", name, () => app.open(server.url(name)), () => server.since(0, name, ["loaded"])[0]);
@@ -139,19 +144,33 @@ export async function session({ label, app: folder, how, options, smoke, startAp
     const typed = Object.fromEntries(editors.map((name) => [name, server.since(0, name, ["hidden"]).at(-1)]));
     for (const name of editors) if (!typed[name]?.used || !typed[name].warning) throw new NoResult(`${name} should have been used and warn before the restart: ${JSON.stringify(typed[name])}`);
     await pause(20_000);
-    const gone = how === "quit" ? await app.quit() : await app.kill();
-    if (!gone) throw new NoResult(`Ardia was still running a minute after the ${how}`);
-    say(`${label}, ${how}: Ardia ended ${how === "quit" ? "by its own quit" : "by a kill"}, ${JSON.stringify(app.ended())}`);
+    if (how === "stay") {
+      const asks = await app.quit({ stay: true });
+      const open = (await app.tabs()).length;
+      const texts = [];
+      for (const [name, tab] of (await app.tabs()).map((one) => [String(one.url).split("/").pop(), one.id]).filter(([one]) => editors.includes(one))) {
+        await app.activate((await app.tabs()).find((one) => one.id !== tab).id);
+        const mark = server.mark();
+        await app.activate(tab);
+        const back = await until(app, () => server.since(mark, name, ["shown"]).at(-1), 30_000, `${name} never answered after Cancel`);
+        texts.push(back.id === typed[name].id && Object.keys(PLACES).every((place) => back.texts[place] === TYPED[place]));
+      }
+      return { ...asks, open, kept: texts.filter(Boolean).length };
+    }
+    const end = how === "quit" ? await app.quit() : { asked: 0, ended: await app.kill() };
+    if (!end.ended) throw new NoResult(`Ardia was still running two minutes after the ${how}; it asked ${end.asked} times`);
+    if (how === "quit" && !end.asked) throw new NoResult("Ardia quit without asking about unsaved text, so this wasn't the case that was meant");
+    say(`${label}, ${how}: Ardia ended ${how === "quit" ? `by its own quit; it asked "Leave site?" ${end.asked} times and Leave was pressed each time` : "by a kill"}, ${JSON.stringify(app.ended())}`);
     await app.stop();
 
-    const restart = server.mark();
+    restart = server.mark();
     app = await start("second");
     await pause(5_000);
-    const tabs = new Map((await app.tabs()).map((tab) => [String(tab.url).split("/").pop(), tab.id]));
-    const missing = [...editors, "ordinary", ...fronts].filter((name) => !tabs.has(name));
+    tabs = new Map((await app.tabs()).map((tab) => [String(tab.url).split("/").pop(), tab.id]));
+    const order = [...slept, "ordinary", fronts[0], ...controls, fronts[1]];
+    const missing = order.filter((name) => !tabs.has(name));
     if (missing.length) throw new NoResult(`after the ${how} these tabs weren't restored: ${missing.join(", ")}`);
-    const restarted = {};
-    for (const name of [...editors, "ordinary", ...fronts]) {
+    for (const name of order) {
       const alone = server.since(restart, name, ["loaded"])[0];
       if (alone) restarted[name] = alone;
       else restarted[name] = (await timed("after the restart", name, async () => (await app.activate(tabs.get(name)), tabs.get(name)), () => server.since(restart, name, ["loaded"])[0])).report;
@@ -159,38 +178,63 @@ export async function session({ label, app: folder, how, options, smoke, startAp
       if (editors.includes(name)) await app.shot(`after-restart-${name}`);
     }
     await app.activate(tabs.get(fronts.at(-1)));
+    return null;
+  };
+  try {
+    const stayed = await drive(prepare);
+    if (stayed) {
+      const alive = app.ended() === null;
+      const fine = alive && !stayed.ended && stayed.asked > 0 && !stayed.stillAsking && stayed.kept === editors.length;
+      say(`   STAYED  ${label}: ${stayed.asked ? "Ardia asked, and Cancel was pressed" : "Ardia DIDN'T ASK"}; ${stayed.stillAsking ? "the question is STILL THERE; " : ""}${alive ? "still running" : "NOT RUNNING ANY MORE"} with ${stayed.open} tabs; all text still in ${stayed.kept} of ${editors.length} pages`);
+      return { label, how, lost: fine ? 0 : null, lines };
+    }
     const asleep = new Map();
     const limit = Date.now() + 22 * 60_000;
     while (Date.now() < limit) {
       for (const { id, page } of await app.tabs()) if (page === "asleep" && !asleep.has(id)) asleep.set(id, Date.now());
       const control = asleep.get(tabs.get("ordinary"));
-      if (control && (editors.every((name) => asleep.has(tabs.get(name))) || Date.now() - control > 200_000)) break;
+      if (control && (slept.every((name) => asleep.has(tabs.get(name))) || Date.now() - control > 200_000)) break;
       app.check();
       await pause(5_000);
     }
     if (!asleep.has(tabs.get("ordinary"))) throw new NoResult("the ordinary page never went to sleep, so nothing is proven about sleep");
+    const wrong = controls.filter((name) => asleep.has(tabs.get(name)));
+    if (wrong.length) throw new NoResult(`the control pages ${wrong.join(", ")} went to sleep, so there is nothing to compare with`);
     let lost = 0;
     const reasons = sleepReasons(app.log());
-    for (const name of editors) {
+    const reopen = async (name) => {
       const before = server.since(restart, name, ["hidden", "loaded"]).at(-1);
       const mark = server.mark();
       await app.activate(tabs.get(name));
-      const answer = await until(app, () => server.since(mark, name, ["shown", "loaded"]).at(-1), 45_000, "").catch((error) => {
+      await until(app, () => server.since(mark, name, ["shown", "loaded"]).at(-1), 45_000, "").catch((error) => {
         if (error.message) throw error;
-        return null;
       });
       await pause(1_500);
-      const final = server.since(mark, name, ["shown", "loaded"]).at(-1) ?? answer;
+      const final = server.since(mark, name, ["shown", "loaded"]).at(-1);
       await app.shot(`after-sleep-${name}`);
-      const slept = asleep.has(tabs.get(name));
-      if (slept !== (final?.id !== before.id)) say(`   NOTE  ${name}: Ardia said ${slept ? "asleep" : "awake"}, but the page ${final?.id === before.id ? "is the same one" : "is a new one"}`);
-      for (const place of Object.keys(PLACES)) {
-        const verdict = judge(TYPED[place], restarted[name].texts[place], final?.texts[place]);
-        if (/BY THE SLEEP/.test(verdict)) lost += 1;
-        say(`| ${label} | ${how} | ${EDITORS[name]} | ${PLACES[place]} | ${restarted[name].texts[place] || "empty"} | ${before.warning ? "on" : "off"} | ${before.used ? "yes" : "no"} | ${slept ? "slept" : "stayed awake"} | ${final ? final.texts[place] || "empty" : "no answer"} | ${verdict} |`);
+      return { before, final, same: final?.id === before.id };
+    };
+    await drive(async () => {
+      for (const name of controls) {
+        const control = await reopen(name);
+        if (!control.same || control.before.used) throw new NoResult(`the control page ${name} ${control.same ? "counts as used" : "was loaded again"}, so it isn't a control`);
+        restarted[name].final = control.final;
       }
-      say(`   ${name}: ${restarted[name].shownFor}; discarded flag after reopening: ${final?.discarded}; Ardia said: ${reasons.get(tabs.get(name))?.join("; ") ?? "nothing about this tab"}`);
-    }
+      say(`   CONTROL  ${label}, ${how}: all ${controls.length} control pages stayed awake, the same pages as after the restart, and nobody used them`);
+      for (const name of slept) {
+        const { before, final, same } = await reopen(name);
+        const didSleep = asleep.has(tabs.get(name));
+        if (didSleep === same) say(`   NOTE  ${name}: Ardia said ${didSleep ? "asleep" : "awake"}, but the page ${same ? "is the same one" : "is a new one"}`);
+        const control = restarted[`control-${name}`];
+        for (const place of Object.keys(PLACES)) {
+          const verdict = judge(restarted[name].texts[place], final?.texts[place], control.texts[place], control.final.texts[place]);
+          if (/^COUNTS/.test(verdict)) lost += 1;
+          const show = (text) => text || "empty";
+          say(`| ${label} | ${how} | ${EDITORS[name]} | ${PLACES[place]} | ${didSleep ? "slept" : "stayed awake"}, warning ${before.warning ? "on" : "off"}, ${before.used ? "used" : "not used"} | ${show(restarted[name].texts[place])} | ${final ? show(final.texts[place]) : "no answer"} | ${show(control.texts[place])} | ${show(control.final.texts[place])} | ${verdict} |`);
+        }
+        say(`   ${name}: ${restarted[name].shownFor}; discarded flag after reopening: ${final?.discarded}; Ardia said: ${reasons.get(tabs.get(name))?.join("; ") ?? "nothing about this tab"}`);
+      }
+    });
     return { label, how, lost, lines };
   } catch (error) {
     if (app) await app.shot("failure").catch(() => {});
@@ -210,14 +254,14 @@ export async function session({ label, app: folder, how, options, smoke, startAp
 }
 
 async function main() {
-  const options = { out: null, repo: process.cwd(), only: null };
+  const options = { out: null, repo: process.cwd(), how: ["quit", "kill"] };
   const apps = [];
   const words = process.argv.slice(2);
   while (words.length) {
     const word = words.shift();
     if (word === "--out") options.out = resolve(words.shift());
     else if (word === "--repo") options.repo = resolve(words.shift());
-    else if (word === "--only") options.only = words.shift();
+    else if (word === "--how") options.how = words.shift().split(",");
     else apps.push(word.split("="));
   }
   if (!options.out || !apps.length || apps.some(([, folder]) => !folder)) {
@@ -225,32 +269,20 @@ async function main() {
     process.exit(64);
   }
   mkdirSync(options.out, { recursive: true });
-  const saved = (label, how) => join(options.out, `result-${label}-${how}.json`);
-  if (options.only) {
-    const [label, folder] = apps[0];
-    const smoke = await import(pathToFileURL(join(options.repo, "scripts/linux/smoke-gpui.mjs")).href);
-    const result = await session({ label, app: resolve(folder), how: options.only, options, smoke, startApp: (run) => run(), print: console.log });
-    writeFileSync(saved(label, options.only), JSON.stringify(result));
-    process.exit(0);
-  }
   const report = join(options.out, "restart.txt");
   writeFileSync(report, "");
   const print = (line) => (console.log(line), appendFileSync(report, `${line}\n`));
-  const alone = apps.flatMap(([label, folder]) => ["quit", "kill"].map((how) => ({ label, folder, how })));
-  const results = await Promise.all(alone.map(async ({ label, folder, how }, at) => {
-    await pause(at * 10_000);
-    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "--out", options.out, "--repo", options.repo, "--only", how, `${label}=${folder}`], { stdio: ["ignore", "pipe", "pipe"] });
-    let said = "";
-    for (const stream of [child.stdout, child.stderr]) stream.setEncoding("utf8").on("data", (chunk) => (said += chunk));
-    const code = await new Promise((done) => child.on("close", done));
-    for (const line of said.trimEnd().split("\n")) print(line);
-    if (code === 0) return JSON.parse(readFileSync(saved(label, how), "utf8"));
-    print(`NO RESULT  ${label}, ${how}: its test process ended with ${code}`);
-    return { label, how, lost: null, lines: [] };
-  }));
-  print("\n| App | Ended by | Page | Place | After the restart | Leave warning when it slept | Counted as used | Slept | Opened again | Result |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+  const smoke = await import(pathToFileURL(join(options.repo, "scripts/linux/smoke-gpui.mjs")).href);
+  let last = Promise.resolve();
+  const drive = (run) => {
+    const turn = last.then(run);
+    last = turn.catch(() => {});
+    return turn;
+  };
+  const results = await Promise.all(options.how.flatMap((how) => apps.map(([label, folder]) => session({ label, app: resolve(folder), how, options, smoke, drive, print }))));
+  print("\n| App | Ended by | Page | Place | The page | After the restart | Opened again | Control, after the restart | Control, at the end | Result |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
   for (const { lines } of results) for (const line of lines.filter((one) => one.startsWith("|"))) print(line);
-  for (const { label, how, lost } of results) print(`ANSWER  ${label}, ${how}: ${lost === null ? "no result" : lost ? `${lost} places lost text to the sleep` : "no text was lost to the sleep"}`);
+  for (const { label, how, lost } of results) print(`ANSWER  ${label}, ${how}: ${lost === null ? "no result" : lost ? `${lost} places lost text that the control still has` : how === "stay" ? "Ardia stayed open with all its text" : "the slept pages have the same text as the controls"}`);
   process.exit(results.some(({ lost }) => lost === null) ? 3 : 0);
 }
 

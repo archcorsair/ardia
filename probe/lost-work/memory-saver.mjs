@@ -203,6 +203,17 @@ export function colourArea({ width, height, pixels }, [r, g, b], tolerance = 6) 
   return count < 10_000 ? null : { x: Math.round(sumX / count), y: Math.round(sumY / count), pixels: count * 4 };
 }
 
+export function leaveQuestion({ width, height, pixels }) {
+  let white = 0;
+  for (let y = 155; y < Math.min(height, 910); y += 2) {
+    for (let x = 195; x < Math.min(width, 1265); x += 2) {
+      const at = (y * width + x) * 3;
+      if (pixels[at] > 252 && pixels[at + 1] > 252 && pixels[at + 2] > 252) white += 4;
+    }
+  }
+  return white > 25_000 && white < 150_000;
+}
+
 export async function run(app, { subjects = SUBJECTS, expect = "any", waitMs, watchMs = 0, beatMs = 5_000, keep, print, note, settleMs = 200_000, pollMs = 10_000, answerMs = 20_000, menuMs = 30_000, label = "this build", updateMs, stepMs }) {
   const fronts = Array.from({ length: keep }, (_, index) => ({ name: `front-${index + 1}`, kind: "front" }));
   const pages = [...subjects, ...MENU_PAGES, ...fronts];
@@ -585,18 +596,30 @@ export async function launch(options, smoke) {
       click: (at) => smoke.clickX11(display, at, 1),
       key: (name) => smoke.keysX11(display, name),
       ended: () => exit,
-      quit: async () => {
+      quit: async ({ stay = false, seconds = 120 } = {}) => {
         await call("quit").catch(() => {});
-        let leaves = 0;
-        for (let tries = 0; tries < 60 && processesIn(layout.runtime).length; tries += 1) {
-          await pause(2_000);
-          if (tries < 1 || !processesIn(layout.runtime).length || exit) continue;
-          writeFileSync(join(out, `quit-asks-${leaves + 1}.png`), smoke.encodePng(capture()));
-          smoke.keysX11(display, "Return");
-          leaves += 1;
+        const running = () => processesIn(layout.runtime).length > 0;
+        const limit = Date.now() + (stay ? 30 : seconds) * 1_000;
+        let asked = 0;
+        while (running() && !exit && Date.now() < limit) {
+          await pause(1_000);
+          if (!running() || exit) break;
+          const frame = capture();
+          if (!leaveQuestion(frame)) continue;
+          asked += 1;
+          writeFileSync(join(out, `quit-asks-${asked}.png`), smoke.encodePng(frame));
+          smoke.keysX11(display, stay ? "Escape" : "Return");
+          await pause(1_500);
+          if (stay) break;
         }
-        note("quit", { pressedLeave: leaves });
-        return processesIn(layout.runtime).length === 0;
+        note("quit", { asked, stay });
+        if (stay) {
+          await pause(10_000);
+          const frame = capture();
+          writeFileSync(join(out, "after-cancel.png"), smoke.encodePng(frame));
+          return { asked, ended: !running(), stillAsking: leaveQuestion(frame) };
+        }
+        return { asked, ended: !running() };
       },
       kill: async () => {
         for (const { pid } of processesIn(layout.runtime)) {
