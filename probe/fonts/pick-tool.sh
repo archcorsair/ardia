@@ -2,7 +2,7 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd); device=$1; work=$(mktemp -d)
 mapfile -t files < <(find /usr/share/fonts -name '*.ttf' -size +60k | sort | awk 'NR % 20 == 0' | awk 'NR <= 60')
-run() { case "$1" in *.py) exec sudo -n python3 -I "$1" "$2" "$3" ;; *) exec sudo -n env BPFTRACE_STRLEN=160 BPFTRACE_MAX_STRLEN=160 bpftrace -B line "$1" "$2" "$3" ;; esac; }
+run() { case "$1" in *.py) exec sudo -n python3 -I "$1" "$2" "$3" ;; *) exec sudo -n env BPFTRACE_STRLEN=96 BPFTRACE_MAX_STRLEN=96 bpftrace -B line "$1" "$2" "$3" ;; esac; }
 for tool in "$here/trace.bt" "$here/trace-numbers.bt" "$here/sampler.py"; do
   python3 -I - "${files[@]}" <<'PY'
 import os, sys

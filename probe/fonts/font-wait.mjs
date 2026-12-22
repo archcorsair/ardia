@@ -84,7 +84,7 @@ async function start({ smoke, layout, dataDir, home, display, dev, out }) {
     if (tries > 200) throw new Error("the app's process never paused for the trace");
     await pause(20);
   }
-  const trace = spawn("sudo", ["-n", ...(process.env.TRACE.endsWith(".py") ? ["python3", "-I"] : ["env", "BPFTRACE_STRLEN=160", "BPFTRACE_MAX_STRLEN=160", "bpftrace", "-B", "line"]), process.env.TRACE, String(proc.pid), String(dev)], { stdio: ["ignore", "pipe", "pipe"] });
+  const trace = spawn("sudo", ["-n", ...(process.env.TRACE.endsWith(".py") ? ["python3", "-I"] : ["env", "BPFTRACE_STRLEN=96", "BPFTRACE_MAX_STRLEN=96", "bpftrace", "-B", "line"]), process.env.TRACE, String(proc.pid), String(dev)], { stdio: ["ignore", "pipe", "pipe"] });
   let traced = "";
   let traceSaid = "";
   let traceEnded = false;
