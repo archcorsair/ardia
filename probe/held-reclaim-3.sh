@@ -18,6 +18,8 @@ ldd "$chrome" | grep "not found" && sudo apt-get install -y -q libnss3 libatk-br
 bad=0
 for round in 1 2 3; do
   echo "round $round"
-  HELD_RECLAIM=1 LD_PRELOAD="$at/held.so" "$chrome" || { code=$?; bad=1; echo "round $round: exit $code"; }
+  for case in {1..16}; do
+    HELD_RECLAIM=$case LD_PRELOAD="$at/held.so" "$chrome" || { code=$?; bad=1; echo "round $round case $case: exit $code"; }
+  done
 done
 exit $bad

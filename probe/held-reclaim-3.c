@@ -190,9 +190,9 @@ __attribute__((constructor)) static void probe(void) {
   reclaimer = ((Instance)offset("INSTANCE"))();
   reclaim = (Reclaim)offset("RECLAIM");
   ((Register)offset("REGISTER"))(reclaimer, ((Allocator)offset("ALLOCATOR"))(0));
-  int bad = 0;
   const int sizes[] = {4000, 100};
-  for (int s = 0; s < 2; s++)
-    for (size_t i = 0; i < sizeof SCENARIOS / sizeof *SCENARIOS; i++) bad |= run(SCENARIOS[i], sizes[s]);
-  _exit(bad);
+  const size_t kinds = sizeof SCENARIOS / sizeof *SCENARIOS;
+  size_t wanted = strtoul(getenv("HELD_RECLAIM"), NULL, 10) - 1;
+  if (wanted >= 2 * kinds) stop("HELD_RECLAIM is a case from 1 to 16");
+  _exit(run(SCENARIOS[wanted % kinds], sizes[wanted / kinds]));
 }
