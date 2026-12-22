@@ -2,7 +2,7 @@ set -euo pipefail
 key=a7c2b4b517fc
 at=$(mktemp -d); url=https://github.com/ardia-browser/ardia/releases/download/engine-$key
 for part in "" -symbols; do
-  curl -sSfL "$url/ArdiaCore-$key-linux-x64$part.tar.xz" -o "$at/p.tar.xz"; tar -xf "$at/p.tar.xz" -C "$at"; rm "$at/p.tar.xz"
+  curl -sSfL "$url/ArdiaCore-$key-linux-x64$part.tar.xz" -o "$at/p.tar.xz"; tar -xf "$at/p.tar.xz" -C "$at"; rm "${at:?}/p.tar.xz"
 done
 chrome=$at/ardiacore-linux-x64/chrome
 id=$(readelf -n "$chrome" | grep -oE 'Build ID: [0-9a-f]+' | cut -d' ' -f3)

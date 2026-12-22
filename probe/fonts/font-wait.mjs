@@ -255,7 +255,7 @@ async function session({ smoke, app, round, dev, slow, stack, options, print }) 
     screen.kill();
     page.close();
     page.closeAllConnections();
-    spawnSync("sudo", ["-n", "rm", "-rf", work]);
+    if (work.startsWith(join(tmpdir(), "ardia-fonts-"))) spawnSync("sudo", ["-n", "rm", "-rf", "--", work]);
   }
   return rows;
 }
