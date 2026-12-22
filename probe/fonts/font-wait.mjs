@@ -15,7 +15,7 @@ const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 export function parseTrace(text) {
   const events = [];
   for (const line of text.split("\n")) {
-    const found = /^([FRODT]) (\d+) (\d+)(?: (\S+))?(?: (\S+))?(?: .*)?$/.exec(line);
+    const found = /^([FRODTW]) (\d+) (\d+)(?: (\S+))?(?: (\S+))?(?: .*)?$/.exec(line);
     if (!found) continue;
     const [, kind, at, took, a, b] = found;
     events.push({ kind, at: Number(at), took: Number(took), from: Number(at) - Number(took), ...(kind === "O" ? { path: a } : a ? { dev: Number(a), ino: Number(b) } : {}) });
@@ -30,24 +30,25 @@ export function measure(events, { from, to, dev }) {
   const opens = inside.filter(({ kind }) => kind === "O");
   const disk = inside.filter(({ kind }) => kind === "D");
   const turns = inside.filter(({ kind }) => kind === "T");
+  const others = inside.filter(({ kind }) => kind === "W");
   const longest = turns.reduce((best, turn) => (turn.took > (best?.took ?? 0) ? turn : best), null);
   const most = (list) => list.reduce((best, { took }) => Math.max(best, took), 0) / MS;
   const sum = (list) => list.reduce((all, { took }) => all + took, 0) / MS;
   const within = longest ? [...waited, ...opens].filter((event) => event.from >= longest.from && event.at <= longest.at) : [];
   return {
     longestStretch: most(turns), fontsInStretch: sum(within), fontWait: sum(waited) + sum(opens), pageReads: waited.length,
-    files: new Set(pages.map(({ ino }) => ino)).size, opened: new Set(opens.map(({ path }) => path)).size, longestRead: most([...waited, ...opens]), diskWait: sum(disk), longestDisk: most(disk),
+    files: new Set(pages.map(({ ino }) => ino)).size, opened: new Set(opens.map(({ path }) => path)).size, longestRead: most([...waited, ...opens]), diskWait: sum(disk), longestDisk: most(disk), otherWait: sum(others), longestOther: most(others),
   };
 }
 
 const ms = (value) => `${value.toFixed(value < 10 ? 1 : 0)}`;
 export const row = (cells) => `| ${cells.join(" | ")} |`;
 export function describe({ round, label, step, m, answer, note }) {
-  return row([round, label, step, ms(m.longestStretch), ms(m.fontsInStretch), answer === null ? "-" : ms(answer), ms(m.fontWait), m.pageReads, m.files, m.opened, ms(m.longestRead), ms(m.diskWait), note ?? ""]);
+  return row([round, label, step, ms(m.longestStretch), ms(m.fontsInStretch), answer === null ? "-" : ms(answer), ms(m.fontWait), m.pageReads, m.files, m.opened, ms(m.longestRead), ms(m.diskWait), `${ms(m.otherWait ?? 0)} (${ms(m.longestOther ?? 0)})`, note ?? ""]);
 }
 export const HEAD = [
-  row(["Round", "App", "Step", "**Longest stretch without returning to its loop, ms**", "of it waiting for fonts, ms", "Longest unanswered question, ms", "All font waits, ms", "Font page reads waited for", "Font files read", "Font files opened", "Longest single font wait, ms", "All disk waits, ms", "Note"]),
-  row(Array.from({ length: 13 }, () => "---")),
+  row(["Round", "App", "Step", "**Longest stretch without returning to its loop, ms**", "of it waiting for fonts, ms", "Longest unanswered question, ms", "All font waits, ms", "Font page reads waited for", "Font files read", "Font files opened", "Longest single font wait, ms", "All disk waits, ms", "Waiting for another thread or process, ms (longest)", "Note"]),
+  row(Array.from({ length: 14 }, () => "---")),
 ];
 
 const root = (command, options = {}) => {
@@ -71,7 +72,14 @@ function stateOf(pid) {
   }
 }
 
-async function start({ smoke, layout, dataDir, home, display, dev, out }) {
+const stackOf = (pid) => new Promise((done) => {
+  const gdb = spawn("sudo", ["-n", "gdb", "-q", "-batch", "-nx", "-p", String(pid), "-ex", "bt 70"], { stdio: ["ignore", "pipe", "ignore"] });
+  let text = "";
+  gdb.stdout.setEncoding("utf8").on("data", (chunk) => (text += chunk));
+  gdb.on("close", () => done(text));
+});
+
+async function start({ smoke, layout, dataDir, home, display, dev, out, stackLaunch }) {
   const base = { ...process.env, HOME: home, DISPLAY: display, ARDIA_DATA_DIR: dataDir, ARDIA_LOG: "info", ARDIA_TEST_TELEMETRY_ENDPOINT: "" };
   delete base.ARDIA_BACKGROUND;
   const { command, args, env } = smoke.displayLaunch({ xvfb: false }, layout.launcher, base);
@@ -104,6 +112,13 @@ async function start({ smoke, layout, dataDir, home, display, dev, out }) {
   let id = 0;
   const call = (method, params = {}, limit = 180_000) => client.request(++id, method, params, limit);
   const limit = Date.now() + 240_000;
+  let stacks = "";
+  const photograph = stackLaunch && (async () => {
+    for (const wait of [700, 1_200, 1_200, 1_200]) {
+      await pause(wait);
+      stacks += `\n== launch stack, ${((now() - began) / MS / 1000).toFixed(1)} s in\n${await stackOf(proc.pid)}`;
+    }
+  })();
   for (;;) {
     check();
     if (Date.now() > limit) throw new Error(`Ardia wasn't ready in four minutes: ${log.slice(-1500)}`);
@@ -111,6 +126,7 @@ async function start({ smoke, layout, dataDir, home, display, dev, out }) {
     if (client && (await call("hello", { protocol: smoke.CONTROL_PROTOCOL }).catch(() => null)) && smoke.statusReady(await call("status").catch(() => null))) break;
     await pause(100);
   }
+  await photograph;
   const ready = now();
   const stop = async () => {
     client?.close();
@@ -127,7 +143,7 @@ async function start({ smoke, layout, dataDir, home, display, dev, out }) {
     writeFileSync(`${out}.trace`, traced);
     writeFileSync(`${out}.log`, log);
   };
-  return { pid: proc.pid, began, ready, call, check, stop, events: () => parseTrace(traced), lost: () => /Lost (\d+)/.exec(traceSaid)?.[1] };
+  return { pid: proc.pid, began, ready, stacks: () => stacks, call, check, stop, events: () => parseTrace(traced), lost: () => /Lost (\d+)/.exec(traceSaid)?.[1] };
 }
 
 async function windowCount(display) {
@@ -145,16 +161,16 @@ async function during(app, act, { stack } = {}) {
   let slowest = 0;
   let quietSince = now();
   let shot = null;
-  const acted = act();
+  const acted = act().catch((error) => error);
   const limit = Date.now() + 150_000;
   while (Date.now() < limit) {
     const asked = now();
-    const asking = app.call("tabs.list");
+    const asking = app.call("tabs.list").catch((error) => error);
     for (let taken = 0; stack && taken < 8; taken += 1) {
       const late = await Promise.race([asking.then(() => false), pause(taken ? 1_500 : 400).then(() => true)]);
       if (!late) break;
       shot = `${shot ?? ""}\n== stack ${taken + 1}, ${((now() - from) / MS / 1000).toFixed(1)} s in\n`;
-      shot += spawnSync("sudo", ["-n", "gdb", "-q", "-batch", "-nx", "-p", String(app.pid), "-ex", "bt 70"], { encoding: "utf8", timeout: 90_000, maxBuffer: 1 << 26 }).stdout;
+      shot += await stackOf(app.pid);
     }
     await asking;
     const took = now() - asked;
@@ -178,7 +194,8 @@ async function session({ smoke, app, round, dev, slow, stack, options, print }) 
   const name = `${round}-${app.label}`;
   const screen = spawn("Xvfb", ["-displayfd", "1", "-screen", "0", "1280x1024x24", "-nolisten", "tcp"], { stdio: ["ignore", "pipe", "ignore"] });
   const display = `:${await new Promise((done, fail) => (screen.stdout.once("data", (chunk) => done(String(chunk).trim())), screen.once("exit", () => fail(new Error("Xvfb didn't start")))))}`;
-  const page = http.createServer((_, res) => res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(`<!doctype html><title>${TITLE}</title><p>page</p>`));
+  const titles = { "/": TITLE, "/thai": "ภาษาไทย ทดสอบ", "/arabic": "العربية اختبار", "/plain": "Plain title" };
+  const page = http.createServer((req, res) => res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(`<!doctype html><title>${titles[req.url] ?? "none"}</title><link rel="icon" href="data:,"><p>page</p>`));
   await new Promise((done) => page.listen(0, "127.0.0.1", done));
   const picture = (step) => {
     try {
@@ -194,7 +211,8 @@ async function session({ smoke, app, round, dev, slow, stack, options, print }) 
   try {
     for (const launch of [1, 2]) {
       cool();
-      running = await start({ smoke, layout, dataDir, home, display, dev, out: join(options.out, `${name}-launch${launch}`) });
+      running = await start({ smoke, layout, dataDir, home, display, dev, out: join(options.out, `${name}-launch${launch}`), stackLaunch: stack && launch === 2 });
+      if (running.stacks()) writeFileSync(join(options.out, `${name}-launch-stack.txt`), running.stacks());
       await pause(launch === 1 ? 6_000 : 15_000);
       const index = existsSync(join(dataDir, "Cache/font-index"));
       tell({ round, label: app.label, step: launch === 1 ? "launch, no index" : "launch again", m: measure(running.events(), { from: running.began, to: running.ready + 2_000 * MS, dev }), answer: null, note: `ready after ${((running.ready - running.began) / MS / 1000).toFixed(1)} s; index file ${index ? "there" : "not there"} afterwards` });
@@ -212,24 +230,24 @@ async function session({ smoke, app, round, dev, slow, stack, options, print }) 
       const seen = await during(running, act, extra);
       await pause(300);
       tell({ round, label: app.label, step: title, m: measure(running.events(), { ...seen, dev }), answer: seen.answer, note: seen.shot ? "a debugger stopped it several times here, so don't use these times" : "" });
-      if (seen.shot) writeFileSync(join(options.out, `${name}-stack.txt`), seen.shot);
+      if (seen.shot) writeFileSync(join(options.out, `${name}-title-stack.txt`), seen.shot);
       return seen;
     };
     const before = await windowCount(display);
     const settings = () => running.call("eval_command", { command: "openSettings" });
-    await step("Settings, first time", settings, { stack });
+    await step("Settings, first time", settings);
     picture("settings");
     const opened = await windowCount(display);
     if (opened <= before) print(`NOTE  ${name}: windows before Settings ${before}, after ${opened}; look at the picture before trusting the Settings row`);
+    const tab = (path) => () => running.call("new_tab", { url: `http://127.0.0.1:${page.address().port}${path}` });
+    await step("Chinese and emoji tab title", tab("/"), { stack });
+    picture("title");
     if (!stack) {
-      smoke.keysX11({ DISPLAY: display, XAUTHORITY: "" }, "ctrl+w");
-      await pause(1_500);
-      const closed = await windowCount(display);
-      picture("after-closing");
-      if (closed < opened) await step("Settings, again", settings);
-      else print(`NOTE  ${name}: Settings didn't close (${opened} windows, then ${closed}), so there is no second Settings step`);
-      await step("Chinese and emoji tab title", () => running.call("new_tab", { url: `http://127.0.0.1:${page.address().port}/` }));
-      picture("title");
+      await step("the same title again", tab("/"));
+      await step("Thai tab title", tab("/thai"));
+      await step("Arabic tab title", tab("/arabic"));
+      await step("Latin tab title", tab("/plain"));
+      picture("titles");
     }
     if (running.lost()) print(`NOTE  ${name}: the kernel trace lost ${running.lost()} events`);
   } finally {
@@ -286,6 +304,7 @@ async function main() {
   for (let round = 1; round <= Number(rounds); round += 1) for (const app of round % 2 ? pair : [...pair].reverse()) await attempt({ app, round, slow: true }, slowRows);
   print("SUMMARY, slow font disk");
   for (const line of summary(slowRows, pair.map(({ label }) => label))) print(line);
+  if (!process.env.STACKS_ONLY) {
   setDelay(0);
   warmFonts();
   const normal = [];
@@ -293,6 +312,7 @@ async function main() {
   print("SUMMARY, normal disk, fonts already in memory");
   for (const line of summary(normal, pair.map(({ label }) => label))) print(line);
   setDelay(delay);
+  }
   for (const app of pair) await attempt({ app, round: "stack", slow: true, stack: true }, []);
   print(`DONE  ${failed} of the sessions failed`);
   process.exit(failed ? 3 : 0);

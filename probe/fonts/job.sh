@@ -15,6 +15,11 @@ quiet sudo -E apt-get install -y -qq --no-install-recommends bpftrace dmsetup x1
 wait "$fetching" || { cat "$work/nightly.log"; echo "NO RESULT  nightly.5 couldn't be fetched"; exit 3; }
 bash "$here/../lost-work/make-app.sh" "$BASE" published "$AGENT_DOWNLOADS/$BASE_RUN/linux-ci-bins-x64" "$apps/main" > "$work/main.log" 2>&1 || { cat "$work/main.log"; echo "NO RESULT  the 1677fc5d08 app couldn't be made"; exit 3; }
 cat "$work/main.log"; mv "$work/nightly/ardia" "$apps/nightly"
+compared=("nightly.5=$apps/nightly" "1677fc5d08=$apps/main=index")
+if [ -n "${FIX:-}" ]; then
+  bash "$here/../lost-work/make-app.sh" "$FIX" published build "$apps/fix" > "$work/fix.log" 2>&1 || { tail -80 "$work/fix.log"; echo "NO RESULT  the app with the fix couldn't be built"; exit 3; }
+  tail -3 "$work/fix.log"; compared+=("with-fix=$apps/fix=index")
+fi
 tar -I zstd -xf "$AGENT_DOWNLOADS/$BASE_RUN/linux-ci-bins-x64/linux-bins.tar.zst" -C "$work/symbols" libardia_app_host.so.debug
 find "$work/symbols" -name '*.debug' | while read -r file; do
   id=$(readelf -n "$file" 2>/dev/null | sed -n 's/.*Build ID: //p' | awk 'NR == 1'); [ -z "$id" ] || sudo install -D -m 644 "$file" "/usr/lib/debug/.build-id/${id:0:2}/${id:2}.debug"
@@ -45,8 +50,8 @@ export TRACE
 echo "set up $(date -u +%T)"
 status=0
 XDG_DATA_HOME="$work/share" XDG_RUNTIME_DIR="$(mkdir -m 700 "$work/run"; mkdir "$work/share"; echo "$work/run")" \
-  scripts/linux/keyring-session node "$here/font-wait.mjs" "$out" "$repo" "${ROUNDS:-3}" "$delay" "nightly.5=$apps/nightly" "1677fc5d08=$apps/main=index" || status=$?
+  scripts/linux/keyring-session node "$here/font-wait.mjs" "$out" "$repo" "${ROUNDS:-3}" "$delay" "${compared[@]}" || status=$?
 echo "fonts exit $status, finished $(date -u +%T)"
-for file in "$out"/stack-*-stack.txt; do [ -f "$file" ] && { echo "== $file"; grep -E '^(#|==)' "$file" | cut -c1-230 | awk 'NR <= 90'; }; done
+for file in "$out"/stack-*-stack.txt; do [ -f "$file" ] && { echo "== $file"; grep -E '^(#|==)' "$file" | cut -c1-230 | awk 'NR <= 330'; }; done
 for file in "$out"/[123]-*.trace "$out"/normal-*.trace; do [ -f "$file" ] && node "$here/split.mjs" "$file"; done | tee "$out/per-file.txt" || true
 gzip -f "$out"/*.trace 2>/dev/null || true
