@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -47,6 +48,13 @@ static atomic_int main_tid, main_done, trim_done;
 
 static void stop(const char *why) { dprintf(1, "SETUP FAILED: %s (errno %d)\n", why, errno); _exit(3); }
 
+static void too_slow(int signal) {
+  (void)signal;
+  dprintf(1, "TOO SLOW in %s 0x%x %s: main finished %d, trim finished %d\n", now.actor == MAIN ? "main" : "trim", now.flags,
+          now.span == EMPTY ? "empty" : "partly", atomic_load(&main_done), atomic_load(&trim_done));
+  _exit(4);
+}
+
 static uintptr_t offset(const char *name) {
   const char *text = getenv(name);
   if (!text || !*text) stop(name);
@@ -87,6 +95,7 @@ static void *handles_a_command(void *arg) {
 static bool fault_arrived(void) {
   struct pollfd ready = {.fd = faults, .events = POLLIN};
   if (poll(&ready, 1, 1) != 1) return false;
+  if (!(ready.revents & POLLIN)) stop("waiting for a page fault");
   struct uffd_msg message;
   if (read(faults, &message, sizeof message) != sizeof message || message.event != UFFD_EVENT_PAGEFAULT) stop("fault event");
   return true;
@@ -172,9 +181,10 @@ static int run(struct Scenario scenario, int size) {
 
 __attribute__((constructor)) static void probe(void) {
   if (!getenv("HELD_RECLAIM")) return;
+  signal(SIGALRM, too_slow);
   alarm(60);
   dl_iterate_phdr(executable, &base);
-  faults = (int)syscall(SYS_userfaultfd, O_CLOEXEC | UFFD_USER_MODE_ONLY);
+  faults = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
   struct uffdio_api api = {.api = UFFD_API};
   if (faults < 0 || ioctl(faults, UFFDIO_API, &api)) stop("userfaultfd");
   reclaimer = ((Instance)offset("INSTANCE"))();
