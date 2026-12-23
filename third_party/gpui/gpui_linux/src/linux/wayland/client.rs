@@ -71,6 +71,9 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1;
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1,
+};
 use wayland_protocols::{
     wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
     xdg::dialog::v1::client::xdg_wm_dialog_v1::{self, XdgWmDialogV1},
@@ -336,6 +339,8 @@ impl Globals {
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InProgressOutput {
+    xdg_output: Option<zxdg_output_v1::ZxdgOutputV1>,
+    logical_size: Option<Size<Pixels>>,
     name: Option<String>,
     scale: Option<i32>,
     position: Option<Point<DevicePixels>>,
@@ -345,10 +350,22 @@ pub struct InProgressOutput {
 }
 
 impl InProgressOutput {
+    fn new(
+        output: &wl_output::WlOutput,
+        manager: Option<&ZxdgOutputManagerV1>,
+        qh: &QueueHandle<WaylandClientStatePtr>,
+    ) -> Self {
+        Self {
+            xdg_output: manager.map(|manager| manager.get_xdg_output(output, qh, output.id())),
+            ..Self::default()
+        }
+    }
+
     fn complete(&self) -> Option<Output> {
         if let Some((position, size)) = self.position.zip(self.size) {
             let scale = self.scale.unwrap_or(1);
             Some(Output {
+                logical_size: self.logical_size,
                 name: self.name.clone(),
                 scale,
                 bounds: Bounds::new(position, size),
@@ -363,6 +380,7 @@ impl InProgressOutput {
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct Output {
+    pub logical_size: Option<Size<Pixels>>,
     pub name: Option<String>,
     pub scale: i32,
     pub bounds: Bounds<DevicePixels>,
@@ -400,6 +418,7 @@ pub(crate) struct WaylandClientState {
     // Kept after each `done`, since outputs only resend the properties that
     // changed before the next one.
     in_progress_outputs: HashMap<ObjectId, InProgressOutput>,
+    output_manager: Option<ZxdgOutputManagerV1>,
     wl_outputs: HashMap<ObjectId, wl_output::WlOutput>,
     // Registry global names of the outputs, for `global_remove`.
     output_globals: HashMap<u32, ObjectId>,
@@ -2049,6 +2068,7 @@ impl WaylandConnection {
         let qh = event_queue.handle();
 
         let mut seats = Seats::default();
+        let output_manager = globals.bind(&qh, 3..=3, ()).ok();
         #[allow(clippy::mutable_key_type)]
         let mut in_progress_outputs = HashMap::default();
         #[allow(clippy::mutable_key_type)]
@@ -2079,7 +2099,10 @@ impl WaylandConnection {
                             &qh,
                             (),
                         );
-                        in_progress_outputs.insert(output.id(), InProgressOutput::default());
+                        in_progress_outputs.insert(
+                            output.id(),
+                            InProgressOutput::new(&output, output_manager.as_ref(), &qh),
+                        );
                         output_globals.insert(global.name, output.id());
                         wl_outputs.insert(output.id(), output);
                     }
@@ -2153,6 +2176,7 @@ impl WaylandConnection {
             last_ime_cursor_rectangle: None,
             outputs: HashMap::default(),
             in_progress_outputs,
+            output_manager,
             output_globals,
             wl_outputs,
             windows: HashMap::default(),
@@ -2797,9 +2821,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     };
                     let output = registry.bind::<wl_output::WlOutput, _, _>(name, version, qh, ());
 
-                    state
-                        .in_progress_outputs
-                        .insert(output.id(), InProgressOutput::default());
+                    let pending = InProgressOutput::new(&output, state.output_manager.as_ref(), qh);
+                    state.in_progress_outputs.insert(output.id(), pending);
                     state.output_globals.insert(name, output.id());
                     state.wl_outputs.insert(output.id(), output);
                 }
@@ -2816,7 +2839,11 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     return;
                 };
                 let was_complete = state.outputs.remove(&id).is_some();
-                state.in_progress_outputs.remove(&id);
+                if let Some(pending) = state.in_progress_outputs.remove(&id)
+                    && let Some(xdg_output) = pending.xdg_output
+                {
+                    xdg_output.destroy();
+                }
                 if let Some(output) = state.wl_outputs.remove(&id)
                     && output.version() >= wl_output::REQ_RELEASE_SINCE
                 {
@@ -2981,6 +3008,30 @@ impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
         drop(state);
 
         window.handle_surface_event(event, outputs);
+    }
+}
+
+delegate_noop!(WaylandClientStatePtr: ignore ZxdgOutputManagerV1);
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ObjectId> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        id: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_output_v1::Event::LogicalSize { width, height } = event
+            && let Some(output) = this
+                .get_client()
+                .borrow_mut()
+                .in_progress_outputs
+                .get_mut(id)
+        {
+            output.logical_size =
+                (width > 0 && height > 0).then(|| size(px(width as f32), px(height as f32)));
+        }
     }
 }
 
@@ -4614,6 +4665,19 @@ fn main_loop_turn_around(mut dispatch: impl FnMut() + 'static) -> Box<dyn FnMut(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+
+    #[test]
+    fn fractional_output_keeps_its_logical_size_independent_of_buffer_scale() {
+        let logical = size(px(1536.), px(864.));
+        let pending = InProgressOutput {
+            position: Some(Point::default()),
+            size: Some(size(DevicePixels(1920), DevicePixels(1080))),
+            scale: Some(2),
+            logical_size: Some(logical),
+            ..Default::default()
+        };
+        assert_eq!(pending.complete().unwrap().logical_size, Some(logical));
+    }
 
     #[test]
     fn each_direct_display_dispatch_from_the_host_is_one_main_loop_turn() {

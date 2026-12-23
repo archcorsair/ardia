@@ -143,6 +143,7 @@ pub struct WaylandWindowState {
     recovery_wait: Option<Duration>,
     presentation: PresentationState,
     in_progress_configure: Option<InProgressConfigure>,
+    configure_bounds: Option<Size<Pixels>>,
     resize_throttle: bool,
     interactive_resize: bool,
     in_progress_window_controls: Option<WindowControls>,
@@ -656,6 +657,7 @@ impl WaylandWindowState {
             tiling: Tiling::default(),
             window_bounds: options.bounds,
             in_progress_configure: None,
+            configure_bounds: None,
             resize_throttle: false,
             interactive_resize: false,
             client,
@@ -1745,17 +1747,16 @@ impl WaylandWindowStatePtr {
 
     pub fn handle_toplevel_event(&self, event: xdg_toplevel::Event) -> bool {
         match event {
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                self.state.borrow_mut().configure_bounds =
+                    (width > 0 && height > 0).then(|| size(px(width as f32), px(height as f32)));
+                false
+            }
             xdg_toplevel::Event::Configure {
                 width,
                 height,
                 states,
             } => {
-                let size = if width == 0 || height == 0 {
-                    None
-                } else {
-                    Some(size(px(width as f32), px(height as f32)))
-                };
-
                 let states = extract_states::<xdg_toplevel::State>(&states);
 
                 let mut tiling = Tiling::default();
@@ -1797,6 +1798,16 @@ impl WaylandWindowStatePtr {
                 }
 
                 let mut state = self.state.borrow_mut();
+                let requested = size(px(width as f32), px(height as f32));
+                let size = if !self.is_configured() && !tiling.is_tiled() {
+                    initial_toplevel_size(requested, state.bounds.size, state.inset(), || {
+                        state
+                            .configure_bounds
+                            .or_else(|| state.client.sole_output()?.1.logical_size)
+                    })
+                } else {
+                    (width > 0 && height > 0).then_some(requested)
+                };
                 state.in_progress_configure = Some(InProgressConfigure {
                     size,
                     fullscreen,
@@ -3516,6 +3527,78 @@ fn compute_outer_size(
 
         new_size
     })
+}
+
+fn initial_toplevel_size(
+    requested: Size<Pixels>,
+    outer: Size<Pixels>,
+    inset: Pixels,
+    limit: impl FnOnce() -> Option<Size<Pixels>>,
+) -> Option<Size<Pixels>> {
+    if requested.width > px(0.) && requested.height > px(0.) {
+        return Some(requested);
+    }
+    let saved = outer.map(|length| (length - inset * 2.).max(px(1.)));
+    let mut geometry = limit().map_or(saved, |bounds| saved.min(&bounds));
+    if requested.width > px(0.) {
+        geometry.width = requested.width;
+    }
+    if requested.height > px(0.) {
+        geometry.height = requested.height;
+    }
+    (geometry != saved).then_some(geometry)
+}
+
+#[cfg(test)]
+mod initial_size_tests {
+    use super::*;
+
+    #[test]
+    fn unspecified_dimensions_fit_the_available_logical_geometry() {
+        let saved = size(px(1800.), px(1120.));
+        let smaller = size(px(1024.), px(768.));
+        for inset in [px(0.), px(8.)] {
+            for width in [px(0.), px(900.), px(1100.)] {
+                for height in [px(0.), px(600.), px(850.)] {
+                    let requested = size(width, height);
+                    let geometry = initial_toplevel_size(requested, saved, inset, || Some(smaller));
+                    let expected = size(
+                        if width == px(0.) {
+                            smaller.width
+                        } else {
+                            width
+                        },
+                        if height == px(0.) {
+                            smaller.height
+                        } else {
+                            height
+                        },
+                    );
+                    assert_eq!(geometry, Some(expected));
+                    let outer = compute_outer_size(inset, geometry, Tiling::default());
+                    assert_eq!(outer, Some(expected.map(|length| length + inset * 2.)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fitting_or_unknown_bounds_leave_the_saved_size_alone() {
+        let saved = size(px(1400.), px(840.));
+        for limit in [None, Some(saved), Some(size(px(1536.), px(864.)))] {
+            assert_eq!(
+                initial_toplevel_size(Size::default(), saved, px(0.), || limit),
+                None
+            );
+        }
+        assert_eq!(
+            initial_toplevel_size(Size::default(), saved, px(8.), || Some(size(
+                px(1384.),
+                px(800.)
+            ))),
+            Some(size(px(1384.), px(800.)))
+        );
+    }
 }
 
 fn native_window_area(window_area: Bounds<Pixels>, radii: Corners<Pixels>) -> Bounds<i32> {
